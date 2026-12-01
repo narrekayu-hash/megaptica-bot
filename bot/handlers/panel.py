@@ -114,6 +114,8 @@ async def home_view(bot: Bot, uid: int):
 
 
 async def chat_view(c: int):
+    if (await settings.get(c))["discussion_only"]:
+        return await discussion_view(c)
     row = await db.one("SELECT title FROM chats WHERE chat_id=?", c)
     rows = [[btn(title, a="sec", c=c, k=key)] for key, (title, _) in SECTIONS.items()]
     rows.append([btn("💬 Комментарии канала", a="dcs", c=c)])
@@ -132,7 +134,8 @@ async def discussion_view(c: int):
     flag = lambda on: "✅" if on else "❌"
     rows = [[btn("Отключить режим" if linked else "Подключить режим", a="dcl", c=c)]]
     rows.extend([[btn(f"{flag(s[key])} {title}", a="dct", c=c, k=key)]
-                 for key, title in DISCUSSION_TOGGLES.items()])
+                 for key, title in DISCUSSION_TOGGLES.items()
+                 if not s["discussion_only"] or key != "discussion_warn_public"])
     rows.extend([
         [btn("Причина предупреждения", a="dce", c=c, k="reason")],
         [btn(f"{flag(template.get('text'))} Текст", a="dce", c=c, k="text"),
@@ -140,6 +143,14 @@ async def discussion_view(c: int):
          btn(f"{flag(template.get('media'))} Медиа", a="dce", c=c, k="media")],
         [btn(f"Кнопки ({len(template.get('rows', []))})", a="dce", c=c, k="buttons")],
         [btn("Предпросмотр", a="dcp", c=c)],
+    ])
+    if s["discussion_only"]:
+        rows.append([btn("« Чаты", a="home")])
+        status = "Режим подключён." if linked else "Подключи режим, чтобы включить обработку комментариев."
+        return ("<b>💬 Комментарии канала</b>\n" + status +
+                "\nПосле удаления сообщения без ответа бот может написать текстовое предупреждение. "
+                "Оно не добавляется в счётчик. Первый комментарий берётся из шаблона ниже."), kb(rows)
+    rows.extend([
         [btn("Лимит, наказание и лог", a="sec", c=c, k="mod"),
          btn("Текст предупреждения", a="txi", c=c, k="mod.warn")],
         [btn("Антиспам", a="sec", c=c, k="spam")],
@@ -479,6 +490,11 @@ async def on_button(cb: CallbackQuery, callback_data: P, state: FSMContext, bot:
     await state.clear()
     if c and not await can_manage(bot, cb.from_user.id, c):
         return await cb.answer("У тебя больше нет прав настраивать этот чат.", show_alert=True)
+    if c and (await settings.get(c))["discussion_only"]:
+        if a not in {"chat", "dcs", "dcl", "dct", "dcp", "dce"}:
+            return await cb.answer("Для этой группы доступны только настройки комментариев.", show_alert=True)
+        if a == "dct" and k == "discussion_warn_public":
+            return await cb.answer("Предупреждения в этой группе публикуются текстом.", show_alert=True)
     if a == "home":
         view = await home_view(bot, cb.from_user.id)
     elif a == "chat":
@@ -714,6 +730,10 @@ async def _form_chat(message: Message, state: FSMContext, bot: Bot):
     if not await can_manage(bot, message.from_user.id, data["c"]):
         await state.clear()
         await message.answer("У тебя больше нет прав настраивать этот чат.")
+        return None
+    if ((await settings.get(data["c"]))["discussion_only"]
+            and await state.get_state() != Form.discussion_value.state):
+        await state.clear()
         return None
     return data
 

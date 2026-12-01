@@ -12,7 +12,7 @@ from . import handlers, menu
 from .config import config
 from .db import db
 from . import spamscore
-from .handlers import achievements, captcha, guard, helpers, sky
+from .handlers import achievements, captcha, discussion, guard, helpers, sky
 
 UPDATES = ["message", "edited_message", "callback_query", "chat_member", "my_chat_member",
            "message_reaction", "message_reaction_count", "channel_post", "edited_channel_post"]
@@ -39,9 +39,11 @@ async def main():
     await db.connect(config.db_path)
     bot = Bot(config.token, default=DefaultBotProperties(parse_mode=ParseMode.HTML, link_preview_is_disabled=True))
     dp = Dispatcher(storage=MemoryStorage())
+    dp.update.outer_middleware(discussion.ObserveDiscussion())
     dp.include_routers(*handlers.build())
     dp.errors.register(on_error)
     try:
+        await discussion.discover_profile(bot)
         await menu.setup(bot)
     except Exception:  # меню команд — не главное, без него бот всё равно работает
         logging.getLogger("bot").exception("Не удалось обновить меню команд")

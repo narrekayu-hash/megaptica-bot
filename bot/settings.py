@@ -117,6 +117,7 @@ DEFAULTS = {
     "posts_on": True,
     "posts_link": True,
     "discussion_channel": 0,
+    "discussion_only": False,
     "discussion_template": None,
     "discussion_autopost": True,
     "discussion_delete": True,
@@ -239,11 +240,21 @@ SECTIONS = {
 }
 SECTION_OF = {k: sec for sec, (_, keys) in SECTIONS.items() for k in keys}
 
+DISCUSSION_USERNAME = "thatskycomments"
+DISCUSSION_DISABLED = dict.fromkeys((
+    "achievements", "antichannel", "antiflood", "antiforward", "antilink", "autoban", "captcha",
+    "clean_service", "cmd_custom", "cmd_events", "cmd_filters", "cmd_notes", "cmd_rules",
+    "games", "helpers", "posts_on", "welcome",
+), False)
+DISCUSSION_DISABLED.update(sky_topic=None, ach_topic=None, games_topic=None, helper_post_topic=None,
+                           stopwords=[], topic_slow={}, topic_noreply=[], warn_action="reset")
+DISCUSSION_COMMANDS = {"ban", "unban", "mute", "unmute", "warn", "unwarn", "warns", "bot", "help"}
+
 _cache = {}
 _titled = set()
 
 
-async def get(chat_id: int) -> dict:
+async def _get(chat_id: int) -> dict:
     s = _cache.get(chat_id)
     if s is None:
         row = await db.one("SELECT settings FROM chats WHERE chat_id=?", chat_id)
@@ -258,12 +269,26 @@ async def get(chat_id: int) -> dict:
     return s
 
 
+async def get(chat_id: int) -> dict:
+    s = await _get(chat_id)
+    return {**s, **DISCUSSION_DISABLED} if s["discussion_only"] else s
+
+
 async def put(chat_id: int, key: str, value):
-    s = await get(chat_id)
+    s = await _get(chat_id)
     s[key] = value
     # храним только отличия от умолчаний, чтобы новые умолчания подхватывались сами
     diff = {k: v for k, v in s.items() if DEFAULTS.get(k) != v}
     await db.execute("UPDATE chats SET settings=? WHERE chat_id=?", json.dumps(diff, ensure_ascii=False), chat_id)
+
+
+async def observe_discussion(chat) -> bool:
+    if chat.type != "supergroup" or (chat.username or "").lower() != DISCUSSION_USERNAME:
+        return False
+    if (await _get(chat.id))["discussion_only"]:
+        return False
+    await put(chat.id, "discussion_only", True)
+    return True
 
 
 async def register(chat_id: int, title: str, active: bool = True):

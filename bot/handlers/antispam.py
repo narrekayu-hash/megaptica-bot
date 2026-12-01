@@ -113,6 +113,10 @@ class Antispam(BaseMiddleware):
         await settings.touch(event.chat)
         if event.from_user:
             await remember_user(event.from_user)
+        if (await settings.get(event.chat.id))["discussion_only"]:
+            if not self.edited and event.from_user and not event.sender_chat:
+                antibot.remember(event.chat.id, event.from_user.id, event.message_id)
+            return await handler(event, data)
         if event.chat.is_forum:
             await remember_topic(event)
         try:

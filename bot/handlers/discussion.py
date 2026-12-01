@@ -12,11 +12,11 @@ from aiogram.filters import Command
 from aiogram.filters.command import CommandObject
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 
-from .. import settings
-from ..actions import warn
+from .. import menu, settings
+from ..actions import announce, warn
 from ..config import config
 from ..db import db
-from ..utils import is_admin, send_content, user_mention
+from ..utils import drop_admins, is_admin, send_content, user_mention
 
 router = Router(name="discussion")
 router.message.filter(F.chat.type == "supergroup", ~F.chat.is_forum)
@@ -42,6 +42,32 @@ _albums: dict[tuple[int, str], list[Message]] = {}
 _links: dict[int, tuple[int | None, float]] = {}
 # Не даём одновременным сообщениям участника перезаписать счётчик предупреждений.
 _warn_locks = [asyncio.Lock() for _ in range(32)]
+
+
+async def discover_profile(bot: Bot):
+    try:
+        chat = await bot.get_chat(f"@{settings.DISCUSSION_USERNAME}")
+        membership = await bot.get_chat_member(chat.id, bot.id)
+    except TelegramAPIError:
+        return
+    if membership.status not in {"left", "kicked"} and await settings.observe_discussion(chat):
+        await menu.sync_chat(bot, chat.id)
+
+
+class ObserveDiscussion(BaseMiddleware):
+    async def __call__(self, handler, update, data):
+        event = (update.message or update.edited_message or update.chat_member or update.my_chat_member
+                 or update.message_reaction or update.message_reaction_count)
+        chat = getattr(event, "chat", None)
+        if chat and chat.type == "supergroup":
+            if await settings.observe_discussion(chat):
+                await menu.sync_chat(data["bot"], chat.id)
+            if update.event_type in {"chat_member", "message_reaction", "message_reaction_count"}:
+                if (await settings.get(chat.id))["discussion_only"]:
+                    if update.event_type == "chat_member":
+                        drop_admins(chat.id)
+                    return
+        return await handler(update, data)
 
 
 def parse_template(raw: str) -> dict:
@@ -269,6 +295,8 @@ class CommentsOnly(BaseMiddleware):
                 await on_forward(bot, event, template)
             return await handler(event, data)
         delete, issue_warn = current["discussion_delete"], current["discussion_warn"]
+        if current["discussion_only"]:
+            issue_warn = delete and issue_warn
         if (not (delete or issue_warn) or event.content_type not in USER_CONTENT or not outside_comments(event)
                 or not await still_linked(bot, chat_id, channel)):
             return await handler(event, data)
@@ -288,9 +316,12 @@ class CommentsOnly(BaseMiddleware):
             kind = WARNED_ALBUM if event.media_group_id else WARNED_MESSAGE
             ref = event.media_group_id or str(event.message_id)
             if await db.seen_add(chat_id, user.id, kind, ref, event.date.timestamp()):
+                if current["discussion_only"]:
+                    await announce(bot, chat_id, f"⚠️ {user_mention(user)}, "
+                                                f"{escape(current['discussion_warn_reason'])}")
+                    return
                 async with _warn_locks[hash((chat_id, user.id)) % len(_warn_locks)]:
                     await warn(bot, event.chat, user.id, user_mention(user), current["discussion_warn_reason"],
                                public=current["discussion_warn_public"])
         if not delete:
             return await handler(event, data)
-
