@@ -9,6 +9,7 @@ from aiogram.filters.callback_data import CallbackData
 from aiogram.types import Chat
 
 from . import antibot, settings
+from .ban_sync import forget_ban
 from .db import db
 from .config import config
 from .texts import t
@@ -50,6 +51,8 @@ async def punish(bot: Bot, chat: Chat, uid: int, name: str, action: str, seconds
     until = timedelta(seconds=seconds) if seconds else None
     if action == "ban":
         await bot.ban_chat_member(chat.id, uid, until_date=until)
+        if (chat.username or "").lower() == settings.DISCUSSION_USERNAME:
+            await forget_ban(chat.id, uid)
     elif action == "mute":
         await bot.restrict_chat_member(chat.id, uid, MUTED, until_date=until)
     elif action == "kick":
@@ -114,6 +117,8 @@ async def spam_ban(bot: Bot, chat: Chat, uid: int, name: str, extra_ids=(), reas
     # сначала удаляем, потом баним: так спам исчезает сразу и не зависит от того, что Telegram делает при бане
     ids, problem = await delete_recent(bot, chat.id, uid, extra_ids)
     await bot.ban_chat_member(chat.id, uid, revoke_messages=True)
+    if (chat.username or "").lower() == settings.DISCUSSION_USERNAME:
+        await forget_ban(chat.id, uid)
     n = 0 if problem else len(ids)
     if log_it:
         await log(bot, chat, f"🤖 {name} забанен(а) как спам-бот, удалено сообщений: {n}"

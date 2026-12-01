@@ -1,4 +1,4 @@
-"""Перенос новых банов из основного чата в группу комментариев."""
+"""Перенос банов и разбанов из основного чата в группу комментариев."""
 
 import asyncio
 import logging
@@ -21,15 +21,19 @@ logger = logging.getLogger(__name__)
 class ObserveBans(BaseMiddleware):
     async def __call__(self, handler, update, data):
         event = update.chat_member
-        if (event and event.chat.type == "supergroup" and (event.chat.username or "").lower() == SOURCE
-                and event.new_chat_member.status == "kicked"):
+        if event and event.chat.type == "supergroup":
+            username = (event.chat.username or "").lower()
             user = event.new_chat_member.user
-            if user.id != data["bot"].id:
+            is_ban_change = "kicked" in (event.old_chat_member.status, event.new_chat_member.status)
+            if username == SOURCE and is_ban_change and user.id != data["bot"].id:
                 await db.execute(
                     "INSERT INTO comment_ban_queue(source_id,user_id,update_id,due) VALUES(?,?,?,?) "
                     "ON CONFLICT(source_id,user_id) DO UPDATE SET update_id=excluded.update_id,"
                     "due=excluded.due,attempts=0 WHERE excluded.update_id>comment_ban_queue.update_id",
                     event.chat.id, user.id, update.update_id, int(time.time()) + CHECK_DELAY)
+            elif username == DISCUSSION_USERNAME.lower() and is_ban_change and event.from_user.id != data["bot"].id:
+                # Местный модератор теперь управляет этим баном.
+                await forget_ban(event.chat.id, user.id)
         return await handler(update, data)
 
 
@@ -48,10 +52,19 @@ async def verified_destination(bot: Bot):
     return group.id
 
 
+async def forget_ban(destination_id: int, user_id: int):
+    await db.execute("DELETE FROM mirrored_comment_bans WHERE destination_id=? AND user_id=?",
+                     destination_id, user_id)
+
+
 async def apply_ban(bot: Bot, source_id: int, destination_id: int, user_id: int, *, now=None):
-    """Запрашивает актуальный бан перед записью и сохраняет независимую модерацию группы комментариев."""
+    """Сверяет актуальное состояние и синхронизирует принадлежащие боту баны."""
     if source_id == destination_id or user_id == bot.id:
         return
+    tracked = await db.one(
+        "SELECT expires FROM mirrored_comment_bans WHERE source_id=? AND destination_id=? AND user_id=?",
+        source_id, destination_id, user_id)
+    destination = None
     try:
         destination = await bot.get_chat_member(destination_id, user_id)
     except TelegramBadRequest as exc:
@@ -60,11 +73,26 @@ async def apply_ban(bot: Bot, source_id: int, destination_id: int, user_id: int,
             "user not found", "member not found", "user_not_participant", "participant_id_invalid"
         }:
             raise
-    else:
-        if destination.status in {"creator", "administrator", "kicked"}:
+    if destination and destination.status in {"creator", "administrator"}:
+        if tracked:
+            await forget_ban(destination_id, user_id)
+        return
+    if destination and destination.status == "kicked":
+        if not tracked:
             return
+        if (destination.user.id != user_id or int(destination.until_date.timestamp()) != tracked["expires"]
+                or (tracked["expires"] and tracked["expires"] <= (time.time() if now is None else now))):
+            await forget_ban(destination_id, user_id)
+            return
+    elif tracked:
+        await forget_ban(destination_id, user_id)
+        tracked = None
     source = await bot.get_chat_member(source_id, user_id)
-    if source.status != "kicked" or source.user.id != user_id:
+    if source.user.id != user_id:
+        return
+    if source.status != "kicked":
+        if tracked and await bot.unban_chat_member(destination_id, user_id, only_if_banned=True):
+            await forget_ban(destination_id, user_id)
         return
     expires = int(source.until_date.timestamp())
     if expires:
@@ -72,7 +100,12 @@ async def apply_ban(bot: Bot, source_id: int, destination_id: int, user_id: int,
         # Telegram превращает слишком короткий или слишком длинный срок в бессрочный.
         if not 35 <= remaining <= 366 * 86400:
             return
-    return await bot.ban_chat_member(destination_id, user_id, until_date=source.until_date if expires else None)
+    if tracked and tracked["expires"] == expires:
+        return
+    if await bot.ban_chat_member(destination_id, user_id, until_date=source.until_date if expires else None):
+        await db.execute(
+            "INSERT OR REPLACE INTO mirrored_comment_bans(source_id,destination_id,user_id,expires) VALUES (?,?,?,?)",
+            source_id, destination_id, user_id, expires)
 
 
 async def finish(row):
