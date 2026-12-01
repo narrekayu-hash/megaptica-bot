@@ -107,6 +107,11 @@ async def on_command(message: Message, bot: Bot, cmd: str, args: str, plain: boo
     chat = message.chat
     thread = thread_of(message)
     s = await settings.get(chat.id)
+    if s["discussion_only"]:
+        if cmd == "help":
+            return await message.reply("Это чат комментариев. Открой пост в канале и нажми «Комментировать».")
+        if ("bot" if cmd == "spambot" else cmd) not in settings.DISCUSSION_COMMANDS:
+            return
     if plain and not s["mod_plain"]:
         raise SkipHandler
     if (cmd == "rules" and not s["cmd_rules"]) or (cmd in ("notes", "get") and not s["cmd_notes"]) \

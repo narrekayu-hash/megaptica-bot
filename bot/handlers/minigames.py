@@ -616,6 +616,8 @@ async def on_button(cb: CallbackQuery, callback_data: G, state: FSMContext, bot:
     await state.clear()
     if not await can_manage(bot, cb.from_user.id, c):
         return await cb.answer("У тебя больше нет прав настраивать этот чат.", show_alert=True)
+    if (await settings.get(c))["discussion_only"]:
+        return await cb.answer("В этой группе играми не управляют.", show_alert=True)
     s = _sessions.get(c)
     name, g = await _load(c, i) if i else (None, None)
     if g is None and a in ("card", "tog", "sig", "edit", "radd", "rdel", "prev", "del", "del2", "run"):

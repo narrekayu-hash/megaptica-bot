@@ -101,6 +101,10 @@ async def on_answer(cb: CallbackQuery, callback_data: Cap, bot: Bot):
         return await cb.answer()
     with suppress(TelegramAPIError):
         await cb.message.delete()
+    if (await settings.get(chat.id))["discussion_only"]:
+        with suppress(TelegramAPIError):
+            await bot.restrict_chat_member(chat.id, cb.from_user.id, await default_permissions(bot, chat.id))
+        return await cb.answer()
     if callback_data.ok:
         await bot.restrict_chat_member(chat.id, cb.from_user.id, await default_permissions(bot, chat.id))
         await cb.answer(await t(chat.id, "new.captcha_ok"))
@@ -119,7 +123,12 @@ async def watchdog(bot: Bot):
                 await db.captcha_pop(row["chat_id"], row["user_id"])
                 with suppress(TelegramAPIError):
                     await bot.delete_message(row["chat_id"], row["message_id"])
-                await _kick(bot, row["chat_id"], row["user_id"])
+                if (await settings.get(row["chat_id"]))["discussion_only"]:
+                    with suppress(TelegramAPIError):
+                        await bot.restrict_chat_member(row["chat_id"], row["user_id"],
+                                                       await default_permissions(bot, row["chat_id"]))
+                else:
+                    await _kick(bot, row["chat_id"], row["user_id"])
         except Exception:
             logger.exception("Ошибка в проверке капчи")
         await asyncio.sleep(10)
