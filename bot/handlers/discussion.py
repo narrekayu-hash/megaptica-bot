@@ -10,7 +10,7 @@ from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
 from aiogram.filters.command import CommandObject
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message, ReplyParameters
 
 from .. import settings
 from ..actions import warn
@@ -24,7 +24,7 @@ log = logging.getLogger(__name__)
 
 USER_CONTENT = {
     "animation", "audio", "checklist", "contact", "dice", "document", "game",
-    "location", "paid_media", "photo", "poll", "sticker", "story", "text",
+    "location", "paid_media", "photo", "poll", "rich_message", "sticker", "story", "text",
     "venue", "video", "video_note", "voice",
 }
 FIRST = "discussion_first"
@@ -94,10 +94,14 @@ async def send_template(bot: Bot, chat_id: int, template: dict, reply_to=None):
     markup = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=label, url=url)] for label, url in rows
     ]) if rows else None
+    article, media = template.get("article"), template.get("media")
+    if article and (source := article.get("source")):
+        reply = ReplyParameters(message_id=reply_to, allow_sending_without_reply=False) if reply_to else None
+        return await bot.copy_message(chat_id, source["chat_id"], source["message_id"],
+                                      reply_parameters=reply, reply_markup=markup)
     text = template.get("text") or ""
     if not template.get("html"):
         text = escape(text)
-    article, media = template.get("article"), template.get("media")
     preview = None
     if article:
         url = article["url"]
@@ -269,7 +273,9 @@ class CommentsOnly(BaseMiddleware):
                 await on_forward(bot, event, template)
             return await handler(event, data)
         delete, issue_warn = current["discussion_delete"], current["discussion_warn"]
-        if (not (delete or issue_warn) or event.content_type not in USER_CONTENT or not outside_comments(event)
+        if (not (delete or issue_warn)
+                or (event.content_type not in USER_CONTENT and not getattr(event, "rich_message", None))
+                or not outside_comments(event)
                 or not await still_linked(bot, chat_id, channel)):
             return await handler(event, data)
 
