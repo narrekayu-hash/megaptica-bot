@@ -215,7 +215,7 @@ class Cleanup:
                 chat = await self.retry(run_id, lambda: self.bot.get_chat(chat_id))
                 if chat.type != "supergroup":
                     raise Unavailable("group")
-                channel = await self.retry(run_id, lambda: self.transport.channel(chat_id))
+                channel = await self.retry(run_id, lambda: self.transport.channel(chat_id, chat.username))
                 if row["status"] == "scan":
                     await self.scan(row, channel)
                     row = await current(run_id)
@@ -267,7 +267,7 @@ class Cleanup:
                     seen.add(user.id)
                     new += 1
                     if user.deleted is True:
-                        entries.append((run_id, user.id, user.access_hash))
+                        entries.append((run_id, user.id, self.transport.candidate_hash(user)))
                 if entries:
                     await db.conn.executemany(
                         "INSERT OR IGNORE INTO cleanup_candidates(run_id,user_id,access_hash) VALUES(?,?,?)",
@@ -390,10 +390,10 @@ def summary(row) -> str:
                       f"Ошибок: {number(row['errors'])}"])
         if row["dry_run"]:
             lines.append(f"Подтверждено для удаления: {number(row['eligible'])}")
-    problem = {"session": "Проверь настройки пользовательской MTProto-сессии.",
-               "group": "MTProto-сессии недоступна эта супергруппа.",
-               "list": "Telegram не отдал весь список участников. Проверь доступ сессии к списку группы.",
-               "rights": "Проверь права администратора и пользовательской MTProto-сессии.",
+    problem = {"session": "Проверь параметры MTProto на хостинге.",
+               "group": "Telegram не дал MTProto-доступ к этой супергруппе. Можно настроить пользовательскую сессию.",
+               "list": "Telegram не отдал весь список. Проверь права бота или попробуй пользовательскую сессию.",
+               "rights": "Проверь право блокировать участников у администратора и аккаунта, подключённого через MTProto.",
                "temporary": "Временная ошибка. Бот продолжит автоматически.",
                "flood": "Telegram ограничил частоту запросов. Бот ждёт указанный сервером срок.",
                "internal": "Telegram или приложение остановили операцию."}.get(row["problem"])

@@ -11,7 +11,7 @@ from telethon import errors, functions, types
 with patch.dict(os.environ, {"BOT_TOKEN": "123456:unused", "OWNER_IDS": "1"}):
     from bot import __main__ as app
     from bot import cleanup_jobs as jobs
-    from bot.cleanup_mtproto import TelegramParticipants
+    from bot.cleanup_mtproto import TelegramParticipants, Unavailable, configured
     from bot.db import db
 
 
@@ -93,6 +93,33 @@ class CleanupSafetyTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(jobs.LeaseLost):
             await jobs.verified_action(
                 self.api, self.channel, 12, 999, False, AsyncMock(side_effect=jobs.LeaseLost))
+        self.assertEqual(self.writes(), [])
+
+    async def test_bot_mode_only_needs_api_id_and_hash_and_reuses_bot_token(self):
+        client = SimpleNamespace(connect=AsyncMock(), disconnect=AsyncMock(),
+                                 sign_in=AsyncMock(return_value=SimpleNamespace(bot=True)))
+        with patch.dict(os.environ, {"CLEANUP_API_ID": "123", "CLEANUP_API_HASH": "dummy",
+                                     "CLEANUP_SESSION": "", "CLEANUP_SESSION_FILE": ""}):
+            with patch("bot.cleanup_mtproto.TelegramClient", return_value=client):
+                adapter = TelegramParticipants()
+                self.assertTrue(configured())
+                self.assertIs(await adapter.connect(), client)
+        client.sign_in.assert_awaited_once_with(bot_token="123456:unused")
+        self.assertEqual(adapter.candidate_hash(types.User(id=12, deleted=True)), 0)
+
+    async def test_bot_mode_resolves_public_name_only_for_the_exact_requested_group(self):
+        self.api.bot_mode = True
+        self.api.client.is_connected = lambda: True
+        self.api.client.get_input_entity = AsyncMock(side_effect=[ValueError(), types.InputPeerChannel(432, 89)])
+        group_id = -1_000_000_000_321
+        with self.assertRaises(Unavailable):
+            await self.api.channel(group_id, "stale_public_name")
+        self.assertEqual([call.args[0] for call in self.api.client.get_input_entity.await_args_list],
+                         [group_id, "@stale_public_name"])
+
+    async def test_bot_zero_hash_still_requires_explicit_deleted_flag(self):
+        self.reply(types.User(id=12, deleted=False))
+        self.assertEqual(await self.verify(access_hash=0), "skipped")
         self.assertEqual(self.writes(), [])
 
 

@@ -6,19 +6,21 @@ from pathlib import Path
 from telethon import TelegramClient, errors, functions, types, utils
 from telethon.sessions import StringSession
 
+from .config import config
+
 
 class Unavailable(Exception):
     """Функция отключена, сессия недействительна или группа недоступна с этой сессии."""
 
 
 def configured() -> bool:
-    return bool(os.getenv("CLEANUP_API_ID") and os.getenv("CLEANUP_API_HASH")
-                and (os.getenv("CLEANUP_SESSION_FILE") or os.getenv("CLEANUP_SESSION")))
+    return bool(os.getenv("CLEANUP_API_ID") and os.getenv("CLEANUP_API_HASH"))
 
 
 class TelegramParticipants:
     def __init__(self):
         self.client = None
+        self.bot_mode = False
 
     async def connect(self):
         if self.client is not None and self.client.is_connected():
@@ -27,10 +29,11 @@ class TelegramParticipants:
             raise Unavailable("session")
         try:
             session_path = os.getenv("CLEANUP_SESSION_FILE")
+            personal = bool(session_path or os.getenv("CLEANUP_SESSION"))
             source = (Path(session_path).read_text(encoding="utf-8") if session_path
-                      else os.environ["CLEANUP_SESSION"])
+                      else os.getenv("CLEANUP_SESSION", ""))
             api_id = int(os.environ["CLEANUP_API_ID"])
-            if api_id <= 0 or not source.strip():
+            if api_id <= 0 or (personal and not source.strip()):
                 raise ValueError
             session = StringSession(source.strip())
         except (OSError, ValueError, UnicodeError) as exc:
@@ -40,13 +43,17 @@ class TelegramParticipants:
                                 request_retries=0, raise_last_call_error=True)
         try:
             await client.connect()
-            me = await client.get_me()
-            if me is None or me.bot:
+            if personal:
+                me = await client.get_me()
+            else:
+                me = await client.sign_in(bot_token=config.token)
+            if me is None or bool(me.bot) == personal:
                 raise Unavailable("session")
         except BaseException:
             await client.disconnect()
             raise
         self.client = client
+        self.bot_mode = not personal
         return client
 
     async def close(self):
@@ -54,21 +61,33 @@ class TelegramParticipants:
             await self.client.disconnect()
             self.client = None
 
-    async def channel(self, chat_id: int):
+    async def channel(self, chat_id: int, username=None):
         client = await self.connect()
         try:
             peer = await client.get_input_entity(chat_id)
         except ValueError:
-            # Строковая сессия не хранит справочник приватных групп. Ищем строго по ID в своих диалогах.
-            async for dialog in client.iter_dialogs():
-                if dialog.id == chat_id:
-                    peer = dialog.input_entity
-                    break
+            if self.bot_mode:
+                if not username:
+                    raise Unavailable("group") from None
+                try:
+                    peer = await client.get_input_entity(f"@{username}")
+                except ValueError:
+                    raise Unavailable("group") from None
             else:
-                raise Unavailable("group")
-        if not isinstance(peer, types.InputPeerChannel):
+                # Строковая сессия не хранит справочник приватных групп.
+                async for dialog in client.iter_dialogs():
+                    if dialog.id == chat_id:
+                        peer = dialog.input_entity
+                        break
+                else:
+                    raise Unavailable("group") from None
+        if not isinstance(peer, types.InputPeerChannel) or utils.get_peer_id(peer) != chat_id:
             raise Unavailable("group")
         return utils.get_input_channel(peer)
+
+    def candidate_hash(self, user) -> int | None:
+        # Telegram позволяет ботам использовать 0 без кэша. В БД не нужен хэш от старой MTProto-сессии.
+        return 0 if self.bot_mode else user.access_hash
 
     async def page(self, channel, offset: int, limit: int):
         result = await self.client(functions.channels.GetParticipantsRequest(

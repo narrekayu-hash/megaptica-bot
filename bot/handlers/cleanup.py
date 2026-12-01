@@ -61,7 +61,7 @@ async def overview(bot: Bot, chat_id: int):
     if last and not last["complete"]:
         lines.append("Последнее сканирование было частичным.")
     if not configured():
-        lines.append("Для сканирования нужна пользовательская MTProto-сессия на хостинге.")
+        lines.append("Для сканирования укажи на хостинге CLEANUP_API_ID и CLEANUP_API_HASH.")
     rows = [[button("🔍 Сканировать участников", "scan", chat_id)],
             [button("🧹 Удалить удалённые аккаунты", "remove", chat_id)],
             [button("⏱ Автоматическая очистка", "plan", chat_id)],
@@ -151,7 +151,7 @@ async def on_cleanup(cb: CallbackQuery, callback_data: C, bot: Bot, cleanup_serv
         return await cb.answer("Нужны доступ к панели и право блокировать участников.", show_alert=True)
     if a == "scan":
         if not configured():
-            return await cb.answer("Сначала настрой MTProto-сессию на хостинге.", show_alert=True)
+            return await cb.answer("Сначала укажи CLEANUP_API_ID и CLEANUP_API_HASH на хостинге.", show_alert=True)
         plan = await jobs.prefs(c)
         run_id = await cleanup_service.create(c, cb.from_user.id, bool(plan["dry_run"]),
                                               target=(cb.message.chat.id, cb.message.message_id))
@@ -180,7 +180,7 @@ async def on_cleanup(cb: CallbackQuery, callback_data: C, bot: Bot, cleanup_serv
     elif a in jobs.PERIODS or a == "off":
         plan = await jobs.prefs(c)
         if a != "off" and not configured():
-            return await cb.answer("Сначала настрой MTProto-сессию на хостинге.", show_alert=True)
+            return await cb.answer("Сначала укажи CLEANUP_API_ID и CLEANUP_API_HASH на хостинге.", show_alert=True)
         if a != "off" and not plan["dry_run"] and i == 0:
             view = (f"Включить автоматическое удаление <b>{jobs.PERIODS[a]}</b>?",
                     keyboard([[button("Подтвердить", a, c, 1)], [button("« Назад", "plan", c)]]))
