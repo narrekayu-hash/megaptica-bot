@@ -116,6 +116,8 @@ DEFAULTS = {
     "achievements": True,
     "posts_on": True,
     "posts_link": True,
+    "discussion_channel": 0,
+    "discussion_template": None,
     "post_rules": [],     # {channel, title, tag, thread, since}: посты с тегом копируются в тему
     "texts": {},          # ключ текста -> свой вариант (см. bot/texts.py)
     "panel_users": {},    # кому владелец дал доступ к панели: id (строкой) -> имя
