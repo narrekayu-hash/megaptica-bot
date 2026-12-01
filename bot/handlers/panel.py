@@ -20,6 +20,7 @@ from ..settings import FIELDS, HINTS, SECTION_OF, SECTIONS
 from ..config import config
 from ..utils import can_manage, fmt_duration, is_chief, parse_duration, send_content, serialize
 from . import discussion
+from .cleanup import button as cleanup_button
 from .moderation import COMMANDS, HELP
 from .achievements import NAMES as ACH_NAMES
 from .minigames import G as GameButton
@@ -119,6 +120,7 @@ async def chat_view(c: int):
     row = await db.one("SELECT title FROM chats WHERE chat_id=?", c)
     rows = [[btn(title, a="sec", c=c, k=key)] for key, (title, _) in SECTIONS.items()]
     rows.append([btn("💬 Комментарии канала", a="dcs", c=c)])
+    rows.append([cleanup_button("🧹 Очистка чата", "home", c)])
     rows.append([btn(KINDS["cmd"][0], a="list", c=c, k="cmd"), btn("⏱ Темы", a="topics", c=c)])
     rows.append([btn(KINDS["filter"][0], a="list", c=c, k="filter"), btn(KINDS["note"][0], a="list", c=c, k="note")])
     rows.append([btn("🤖 Метки спама", a="mk", c=c), btn("✏️ Тексты", a="txs", c=c)])

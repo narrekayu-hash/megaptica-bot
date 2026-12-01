@@ -71,6 +71,40 @@ CREATE TABLE IF NOT EXISTS sky_shard_reminders(
     chat_id INTEGER PRIMARY KEY,
     message_id INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS cleanup_settings(
+    chat_id INTEGER PRIMARY KEY, actor_id INTEGER NOT NULL, period TEXT,
+    next_at INTEGER, dry_run INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS cleanup_runs(
+    id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL, actor_id INTEGER NOT NULL,
+    automatic INTEGER NOT NULL, dry_run INTEGER NOT NULL, status TEXT NOT NULL,
+    started INTEGER NOT NULL, scanned_at INTEGER, cleaned_at INTEGER, finished INTEGER,
+    progress_chat INTEGER, progress_message INTEGER, retry_at INTEGER NOT NULL DEFAULT 0,
+    lease_owner TEXT, lease_until INTEGER NOT NULL DEFAULT 0,
+    total INTEGER, checked INTEGER NOT NULL DEFAULT 0, found INTEGER NOT NULL DEFAULT 0,
+    complete INTEGER NOT NULL DEFAULT 0, problem TEXT,
+    removed INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0,
+    errors INTEGER NOT NULL DEFAULT 0, eligible INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS cleanup_active ON cleanup_runs(chat_id)
+    WHERE status IN ('scan', 'confirm', 'clean');
+CREATE INDEX IF NOT EXISTS cleanup_history ON cleanup_runs(chat_id, id DESC);
+CREATE TABLE IF NOT EXISTS cleanup_candidates(
+    run_id INTEGER NOT NULL, user_id INTEGER NOT NULL, access_hash INTEGER,
+    state TEXT NOT NULL DEFAULT 'pending', PRIMARY KEY(run_id, user_id)
+);
+CREATE TRIGGER IF NOT EXISTS cleanup_count_result AFTER UPDATE OF state ON cleanup_candidates
+    WHEN OLD.state = 'pending' AND NEW.state != 'pending'
+BEGIN
+    UPDATE cleanup_runs SET removed=removed+(NEW.state='removed'), skipped=skipped+(NEW.state='skipped'),
+        errors=errors+(NEW.state='error'), eligible=eligible+(NEW.state IN ('eligible','removed'))
+    WHERE id=NEW.run_id;
+END;
+CREATE TRIGGER IF NOT EXISTS cleanup_drop_candidates AFTER UPDATE OF status ON cleanup_runs
+    WHEN NEW.status IN ('done','cancelled','failed')
+BEGIN
+    DELETE FROM cleanup_candidates WHERE run_id=NEW.id;
+END;
 """
 
 

@@ -14,9 +14,13 @@ idna==3.20
 magic-filter==1.0.12
 multidict==7.2.1
 propcache==0.5.4
+pyaes==1.6.1
+pyasn1==0.6.5
 pydantic==2.13.5
 pydantic_core==2.46.5
 python-dotenv==1.2.4
+rsa==4.9.1
+telethon==1.46.0
 typing-inspection==0.4.4
 typing_extensions==4.16.0
 tzdata==2026.6

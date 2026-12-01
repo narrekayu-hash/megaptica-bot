@@ -10,9 +10,10 @@ from aiogram.types import ErrorEvent
 
 from . import handlers, menu
 from .config import config
+from .cleanup_jobs import Cleanup
 from .db import db
 from . import spamscore
-from .handlers import achievements, captcha, discussion, guard, helpers, sky
+from .handlers import achievements, captcha, cleanup as cleanup_panel, discussion, guard, helpers, sky
 
 UPDATES = ["message", "edited_message", "callback_query", "chat_member", "my_chat_member",
            "message_reaction", "message_reaction_count", "channel_post", "edited_channel_post"]
@@ -40,7 +41,9 @@ async def main():
     bot = Bot(config.token, default=DefaultBotProperties(parse_mode=ParseMode.HTML, link_preview_is_disabled=True))
     dp = Dispatcher(storage=MemoryStorage())
     dp.update.outer_middleware(discussion.ObserveDiscussion())
-    dp.include_routers(*handlers.build())
+    cleanup_service = Cleanup(bot, cleanup_panel.edit_progress)
+    dp["cleanup_service"] = cleanup_service
+    dp.include_routers(*handlers.build(), cleanup_panel.router)
     dp.errors.register(on_error)
     try:
         await discussion.discover_profile(bot)
@@ -53,6 +56,7 @@ async def main():
     congrats = asyncio.create_task(achievements.announcer(bot))
     words = asyncio.create_task(guard.saver())
     copies = asyncio.create_task(backups())
+    cleanup_scheduler = asyncio.create_task(cleanup_service.scheduler())
     try:
         await dp.start_polling(bot, allowed_updates=UPDATES)
     finally:
@@ -62,6 +66,9 @@ async def main():
         congrats.cancel()
         words.cancel()
         copies.cancel()
+        cleanup_scheduler.cancel()
+        await asyncio.gather(cleanup_scheduler, return_exceptions=True)
+        await cleanup_service.close()
         await spamscore.flush()
         await db.close()
         await bot.session.close()
