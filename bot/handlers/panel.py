@@ -54,6 +54,7 @@ DISCUSSION_TOGGLES = {
     "discussion_warn_public": "Показывать предупреждения в группе",
     "discussion_autopost": "Публиковать первый комментарий",
 }
+DISCUSSION_FIELDS = {"reason", "text", "buttons", "article", "media"}
 
 
 class P(CallbackData, prefix="p"):
@@ -134,19 +135,22 @@ async def discussion_view(c: int):
                  for key, title in DISCUSSION_TOGGLES.items()])
     rows.extend([
         [btn("Причина предупреждения", a="dce", c=c, k="reason")],
-        [btn("Текст комментария", a="dce", c=c, k="text"),
-         btn(f"Кнопки ({len(template.get('rows', []))})", a="dce", c=c, k="buttons")],
+        [btn(f"{flag(template.get('text'))} Текст", a="dce", c=c, k="text"),
+         btn(f"{flag(template.get('article'))} Статья", a="dce", c=c, k="article"),
+         btn(f"{flag(template.get('media'))} Медиа", a="dce", c=c, k="media")],
+        [btn(f"Кнопки ({len(template.get('rows', []))})", a="dce", c=c, k="buttons")],
         [btn("Предпросмотр", a="dcp", c=c)],
         [btn("Лимит, наказание и лог", a="sec", c=c, k="mod"),
          btn("Текст предупреждения", a="txi", c=c, k="mod.warn")],
+        [btn("Антиспам", a="sec", c=c, k="spam")],
         [btn("« Назад", a="chat", c=c)],
     ])
     status = "Подключён к привязанному каналу." if linked else "Режим выключен. Настройки можно задать заранее."
-    missing = "\nДля публикации задай текст первого комментария." if not template.get("text") else ""
+    missing = "\nДля публикации добавь текст, статью, медиа или кнопки." if not discussion.has_content(template) else ""
     return (f"<b>💬 Комментарии канала</b>\n{status}\n\n"
             "Удаление и предупреждения за сообщения вне веток включаются отдельно. "
-            "Предупреждения используют общий счётчик группы. "
-            "Шаблон с кнопками применяется к новым постам." + missing), kb(rows)
+            "Предупреждения используют общий счётчик группы. Метки /бот общие для всех чатов Мегаптицы. "
+            "Шаблон применяется к новым постам." + missing), kb(rows)
 
 
 async def section_view(c: int, sec: str):
@@ -503,11 +507,14 @@ async def on_button(cb: CallbackQuery, callback_data: P, state: FSMContext, bot:
         view = await discussion_view(c)
     elif a == "dcp":
         template = (await settings.get(c))["discussion_template"] or {}
-        if not template.get("text"):
-            return await cb.answer("Сначала задай текст комментария.", show_alert=True)
-        await cb.message.answer(template["text"], **discussion.template_options(template))
+        if not discussion.has_content(template):
+            return await cb.answer("Сначала настрой шаблон комментария.", show_alert=True)
+        try:
+            await discussion.send_template(bot, cb.from_user.id, template)
+        except TelegramAPIError:
+            return await cb.answer("Telegram не принял шаблон. Проверь текст, ссылки и медиа.", show_alert=True)
         return await cb.answer()
-    elif a == "dce" and k in ("reason", "text", "buttons"):
+    elif a == "dce" and k in DISCUSSION_FIELDS:
         s = await settings.get(c)
         template = s["discussion_template"] or {}
         if k == "reason":
@@ -519,6 +526,15 @@ async def on_button(cb: CallbackQuery, callback_data: P, state: FSMContext, bot:
             if template.get("rows"):
                 current = "\n".join(f"{label} | {url}" for label, url in template["rows"])
                 hint += "\n\nСейчас:\n" + escape(current[:3000])
+        elif k == "article":
+            hint = ("Отправь ссылку на статью, например Telegraph, или <code>Название | https://ссылка</code>. "
+                    "Без медиа Telegram может показать предпросмотр статьи. С медиа ссылка будет в подписи. "
+                    "«-» уберёт статью.")
+            if template.get("article"):
+                hint += "\n\nСейчас: " + escape(template["article"]["url"])
+        elif k == "media":
+            hint = ("Пришли одно фото, видео, GIF, файл, аудио или голосовое. Подпись задаётся в поле «Текст». "
+                    "«-» уберёт медиа.")
         else:
             hint = "Отправь текст первого комментария. Форматирование Telegram сохранится. «-» очистит текст."
         await state.set_state(Form.discussion_value)
@@ -709,7 +725,7 @@ async def on_discussion_value(message: Message, state: FSMContext, bot: Bot):
         return
     c, k = data["c"], data["k"]
     raw = (message.text or "").strip()
-    if not raw:
+    if not raw and k != "media":
         return await message.answer("Отправь текст или «-» для сброса.")
     if k == "reason":
         reason = settings.DEFAULTS["discussion_warn_reason"] if raw == "-" else raw
@@ -721,16 +737,22 @@ async def on_discussion_value(message: Message, state: FSMContext, bot: Bot):
         try:
             if k == "buttons":
                 template["rows"] = [] if raw == "-" else discussion.parse_buttons(raw)
+            elif k == "article":
+                template["article"] = None if raw == "-" else discussion.parse_article(raw)
+            elif k == "media":
+                media = serialize(message) if raw != "-" else None
+                if raw != "-" and (message.media_group_id or not media or media["kind"] in {"text", "sticker"}):
+                    return await message.answer("Пришли одно фото, видео, GIF, файл, аудио или голосовое.")
+                template["media"] = {key: media[key] for key in ("kind", "file")} if media else None
             else:
                 template.update(text="" if raw == "-" else message.html_text, html=True)
-            if template.get("text") or template.get("rows"):
-                await message.answer(template.get("text") or "Предпросмотр кнопок",
-                                     **discussion.template_options(template))
+            if discussion.has_content(template):
+                await discussion.send_template(bot, message.chat.id, template)
         except ValueError as exc:
             return await message.answer(f"⚠️ {escape(str(exc))}")
         except TelegramAPIError:
-            return await message.answer("Telegram не принял шаблон. Проверь длину текста и ссылки на кнопках.")
-        await settings.put(c, "discussion_template", template if template.get("text") or template.get("rows") else None)
+            return await message.answer("Telegram не принял шаблон. Проверь длину текста, ссылки и медиа.")
+        await settings.put(c, "discussion_template", template if discussion.has_content(template) else None)
     await state.clear()
     text, markup = await discussion_view(c)
     await message.answer("✅ Сохранено.\n\n" + text, reply_markup=markup)

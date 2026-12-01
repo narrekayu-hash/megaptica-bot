@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import time
+from html import escape
 from urllib.parse import urlsplit
 
 from aiogram import F, BaseMiddleware, Bot, Router
@@ -9,13 +10,13 @@ from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
 from aiogram.filters.command import CommandObject
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyParameters
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 
 from .. import settings
 from ..actions import warn
 from ..config import config
 from ..db import db
-from ..utils import is_admin, user_mention
+from ..utils import is_admin, send_content, user_mention
 
 router = Router(name="discussion")
 router.message.filter(F.chat.type == "supergroup", ~F.chat.is_forum)
@@ -26,9 +27,9 @@ USER_CONTENT = {
     "location", "paid_media", "photo", "poll", "sticker", "story", "text",
     "venue", "video", "video_note", "voice",
 }
-OUTSIDE = "discussion_outside"
 FIRST = "discussion_first"
 WARNED_ALBUM = "discussion_warned_album"
+WARNED_MESSAGE = "discussion_warned_message"
 TEMPLATE_HELP = (
     "Отправь одним сообщением:\n"
     "/commenttemplate Текст первого комментария\n"
@@ -61,20 +62,55 @@ def parse_buttons(buttons: str) -> list:
             continue
         label, pipe, url = line.partition("|")
         label, url = label.strip(), url.strip()
-        parsed = urlsplit(url)
-        if (not pipe or not label or not parsed.hostname
-                or parsed.scheme not in {"https", "http", "tg"} or any(c.isspace() for c in url)):
+        if not pipe or not label or not valid_url(url, {"https", "http", "tg"}):
             raise ValueError("Укажи название кнопки и полную ссылку через «|».")
         rows.append([label, url])
     return rows
 
 
-def template_options(template: dict) -> dict:
+def valid_url(url: str, schemes: set[str]) -> bool:
+    try:
+        parsed = urlsplit(url)
+        return bool(parsed.scheme in schemes and parsed.hostname and not any(c.isspace() for c in url))
+    except ValueError:
+        return False
+
+
+def parse_article(raw: str) -> dict:
+    label, pipe, url = raw.partition("|")
+    title = label.strip() if pipe else "Открыть статью"
+    url = (url if pipe else label).strip()
+    if "\n" in title or not title or not valid_url(url, {"https", "http"}):
+        raise ValueError("Отправь ссылку на статью или «Название | https://ссылка».")
+    return {"title": title, "url": url}
+
+
+def has_content(template: dict) -> bool:
+    return any(template.get(key) for key in ("text", "rows", "article", "media"))
+
+
+async def send_template(bot: Bot, chat_id: int, template: dict, reply_to=None):
     rows = template.get("rows", [])
     markup = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=label, url=url)] for label, url in rows
     ]) if rows else None
-    return {"reply_markup": markup, "parse_mode": "HTML" if template.get("html") else None}
+    text = template.get("text") or ""
+    if not template.get("html"):
+        text = escape(text)
+    article, media = template.get("article"), template.get("media")
+    preview = None
+    if article:
+        url = article["url"]
+        link = f'<a href="{escape(url, quote=True)}">{escape(article["title"])}</a>'
+        text = f"{text}\n\n{link}" if text else link
+        if not media:
+            preview = LinkPreviewOptions(is_disabled=False, url=url)
+    if media:
+        payload = {**media, "text": text or None}
+    else:
+        payload = {"kind": "text", "text": text or "Полезные ссылки"}
+    await send_content(bot, chat_id, payload, reply_to=reply_to, allow_sending_without_reply=False,
+                       reply_markup=markup, link_preview_options=preview)
 
 
 async def check_permissions(bot: Bot, chat_id: int, choices: dict):
@@ -133,7 +169,7 @@ async def configure(message: Message, command: CommandObject, bot: Bot):
 
 
 @router.message(Command("commenttemplate"))
-async def set_template(message: Message, command: CommandObject):
+async def set_template(message: Message, command: CommandObject, bot: Bot):
     if not message.from_user or message.sender_chat or message.from_user.id not in config.owners:
         raise SkipHandler
     raw = (command.args or "").strip()
@@ -143,11 +179,12 @@ async def set_template(message: Message, command: CommandObject):
         await settings.put(message.chat.id, "discussion_autopost", False)
         return await message.reply("Автокомментарий выключен.")
     try:
-        template = parse_template(raw)
+        previous = (await settings.get(message.chat.id))["discussion_template"] or {}
+        template = {**previous, **parse_template(raw), "html": False}
     except ValueError as exc:
         return await message.reply(f"⚠️ {exc}\n\n{TEMPLATE_HELP}", parse_mode=None)
     try:
-        await message.reply(template["text"], **template_options(template))
+        await send_template(bot, message.chat.id, template, reply_to=message.message_id)
     except TelegramAPIError as exc:
         log.warning("Telegram не принял шаблон комментария: %s", exc)
         return await message.reply("Telegram не принял шаблон. Проверь текст и ссылки.")
@@ -161,11 +198,7 @@ async def post_first(bot: Bot, root: Message, template: dict, key: str):
     if not await db.seen_add(chat_id, 0, FIRST, key, root.date.timestamp()):
         return
     try:
-        await bot.send_message(
-            chat_id, template["text"],
-            reply_parameters=ReplyParameters(message_id=root.message_id, allow_sending_without_reply=False),
-            **template_options(template),
-        )
+        await send_template(bot, chat_id, template, reply_to=root.message_id)
     except TelegramAPIError:
         await db.seen_del(chat_id, 0, FIRST, key)
         log.exception("Не удалось оставить комментарий под сообщением %s в %s", root.message_id, chat_id)
@@ -194,18 +227,13 @@ async def on_forward(bot: Bot, message: Message, template: dict):
 
 def active_template(current: dict):
     template = current["discussion_template"]
-    return template if current["discussion_autopost"] and template and template.get("text") else None
+    return template if current["discussion_autopost"] and template and has_content(template) else None
 
 
-async def outside_comments(message: Message) -> bool:
-    parent = message.reply_to_message
-    if parent:
-        if parent.is_automatic_forward:
-            return False
-        return bool(await db.seen_ts(message.chat.id, 0, OUTSIDE, str(parent.message_id)))
+def outside_comments(message: Message) -> bool:
     # У вложенного ответа Telegram может не прислать родителя целиком.
     # При наличии признаков ответа не удаляем его без подтверждения.
-    return not any((message.message_thread_id, message.external_reply, message.quote,
+    return not any((message.reply_to_message, message.message_thread_id, message.external_reply, message.quote,
                     message.reply_to_story, message.reply_to_checklist_task_id, message.reply_to_poll_option_id))
 
 
@@ -241,11 +269,10 @@ class CommentsOnly(BaseMiddleware):
                 await on_forward(bot, event, template)
             return await handler(event, data)
         delete, issue_warn = current["discussion_delete"], current["discussion_warn"]
-        if (not (delete or issue_warn) or event.content_type not in USER_CONTENT or not await outside_comments(event)
+        if (not (delete or issue_warn) or event.content_type not in USER_CONTENT or not outside_comments(event)
                 or not await still_linked(bot, chat_id, channel)):
             return await handler(event, data)
 
-        await db.seen_add(chat_id, 0, OUTSIDE, str(event.message_id), event.date.timestamp())
         if (sender and sender.id == chat_id) or (not sender and user and (
                 user.is_bot or await is_admin(bot, chat_id, user.id))):
             return await handler(event, data)
@@ -258,8 +285,9 @@ class CommentsOnly(BaseMiddleware):
                 return
         # Сообщение от имени канала можно удалить, но его автора Telegram не раскрывает.
         if issue_warn and user and not sender:
-            if not event.media_group_id or await db.seen_add(
-                    chat_id, user.id, WARNED_ALBUM, event.media_group_id, event.date.timestamp()):
+            kind = WARNED_ALBUM if event.media_group_id else WARNED_MESSAGE
+            ref = event.media_group_id or str(event.message_id)
+            if await db.seen_add(chat_id, user.id, kind, ref, event.date.timestamp()):
                 async with _warn_locks[hash((chat_id, user.id)) % len(_warn_locks)]:
                     await warn(bot, event.chat, user.id, user_mention(user), current["discussion_warn_reason"],
                                public=current["discussion_warn_public"])
