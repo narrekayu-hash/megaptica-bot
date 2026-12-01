@@ -62,17 +62,19 @@ async def punish(bot: Bot, chat: Chat, uid: int, name: str, action: str, seconds
     await log(bot, chat, text)
 
 
-async def warn(bot: Bot, chat: Chat, uid: int, name: str, reason="", by=None, thread=None):
+async def warn(bot: Bot, chat: Chat, uid: int, name: str, reason="", by=None, thread=None, *, public=True):
     s = await settings.get(chat.id)
     n, limit = await db.add_warn(chat.id, uid, 1), s["warn_limit"]
     text = await t(chat.id, "mod.warn", user=name, count=n, limit=limit,
                    reason=await reason_line(chat.id, reason), admin=await admin_line(chat.id, by))
-    await announce(bot, chat.id, text, thread)
+    if public:
+        await announce(bot, chat.id, text, thread)
     await log(bot, chat, text)
     if n >= limit:
         await db.reset_warns(chat.id, uid)
-        await punish(bot, chat, uid, name, s["warn_action"], s["mute_minutes"] * 60,
-                     "лимит предупреждений", thread=thread)
+        if s["warn_action"] != "reset":
+            await punish(bot, chat, uid, name, s["warn_action"], s["mute_minutes"] * 60,
+                         "лимит предупреждений", thread=thread)
 
 
 async def remove(bot: Bot, chat_id: int, ids) -> str:

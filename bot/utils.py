@@ -175,18 +175,24 @@ def ephemeral(user_id: int) -> EphemeralMessageParameters:
     return EphemeralMessageParameters(receiver_user_id=user_id)
 
 
-async def send_content(bot: Bot, chat_id: int, data: str, reply_to=None, thread=None,
-                       only_for=None, reply_to_ephemeral=None):
-    d = json.loads(data)
+async def send_content(bot: Bot, chat_id: int, data: str | dict, reply_to=None, thread=None,
+                       only_for=None, reply_to_ephemeral=None, *, reply_markup=None,
+                       allow_sending_without_reply=True, link_preview_options=None):
+    d = json.loads(data) if isinstance(data, str) else data
     kw = {"chat_id": chat_id, "message_thread_id": thread}
+    if reply_markup is not None:
+        kw["reply_markup"] = reply_markup
     if only_for:
         kw["ephemeral_message_parameters"] = ephemeral(only_for)
     if reply_to_ephemeral:
         kw["reply_parameters"] = ReplyParameters(ephemeral_message_id=reply_to_ephemeral)
     elif reply_to:
-        kw["reply_parameters"] = ReplyParameters(message_id=reply_to, allow_sending_without_reply=True)
+        kw["reply_parameters"] = ReplyParameters(
+            message_id=reply_to, allow_sending_without_reply=allow_sending_without_reply)
     kind = d["kind"]
     if kind == "text":
+        if link_preview_options is not None:
+            kw["link_preview_options"] = link_preview_options
         await bot.send_message(text=d["text"], **kw)
     elif kind == "sticker":
         await bot.send_sticker(sticker=d["file"], **kw)

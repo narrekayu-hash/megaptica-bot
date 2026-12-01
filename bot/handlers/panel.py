@@ -19,6 +19,7 @@ from ..db import db
 from ..settings import FIELDS, HINTS, SECTION_OF, SECTIONS
 from ..config import config
 from ..utils import can_manage, fmt_duration, is_chief, parse_duration, send_content, serialize
+from . import discussion
 from .moderation import COMMANDS, HELP
 from .achievements import NAMES as ACH_NAMES
 from .minigames import G as GameButton
@@ -46,6 +47,14 @@ KINDS = {
 PREFIX = {"cmd": "/", "note": "#", "filter": ""}
 NO_ACCESS = ("Привет! Я бот-модератор чата.\n\nНастраивать меня могут только создатель чата и админы "
              "с правом «Изменение профиля группы».")
+DISCUSSION_TOGGLES = {
+    "spambot_cmd": "Команда /бот",
+    "discussion_delete": "Удалять сообщения вне веток",
+    "discussion_warn": "Выдавать предупреждения",
+    "discussion_warn_public": "Показывать предупреждения в группе",
+    "discussion_autopost": "Публиковать первый комментарий",
+}
+DISCUSSION_FIELDS = {"reason", "text", "buttons", "article", "media"}
 
 
 class P(CallbackData, prefix="p"):
@@ -55,6 +64,7 @@ class P(CallbackData, prefix="p"):
 
 
 class Form(StatesGroup):
+    discussion_value = State()
     value = State()
     topic = State()
     item_name = State()
@@ -106,12 +116,41 @@ async def home_view(bot: Bot, uid: int):
 async def chat_view(c: int):
     row = await db.one("SELECT title FROM chats WHERE chat_id=?", c)
     rows = [[btn(title, a="sec", c=c, k=key)] for key, (title, _) in SECTIONS.items()]
+    rows.append([btn("💬 Комментарии канала", a="dcs", c=c)])
     rows.append([btn(KINDS["cmd"][0], a="list", c=c, k="cmd"), btn("⏱ Темы", a="topics", c=c)])
     rows.append([btn(KINDS["filter"][0], a="list", c=c, k="filter"), btn(KINDS["note"][0], a="list", c=c, k="note")])
     rows.append([btn("🤖 Метки спама", a="mk", c=c), btn("✏️ Тексты", a="txs", c=c)])
     rows.append([btn("👥 Доступ к панели", a="acc", c=c)])
     rows.append([btn("« Чаты", a="home")])
     return f"⚙️ <b>{escape(row['title'] if row else str(c))}</b>\nЧто настраиваем?", kb(rows)
+
+
+async def discussion_view(c: int):
+    s = await settings.get(c)
+    template = s["discussion_template"] or {}
+    linked = s["discussion_channel"]
+    flag = lambda on: "✅" if on else "❌"
+    rows = [[btn("Отключить режим" if linked else "Подключить режим", a="dcl", c=c)]]
+    rows.extend([[btn(f"{flag(s[key])} {title}", a="dct", c=c, k=key)]
+                 for key, title in DISCUSSION_TOGGLES.items()])
+    rows.extend([
+        [btn("Причина предупреждения", a="dce", c=c, k="reason")],
+        [btn(f"{flag(template.get('text'))} Текст", a="dce", c=c, k="text"),
+         btn(f"{flag(template.get('article'))} Статья", a="dce", c=c, k="article"),
+         btn(f"{flag(template.get('media'))} Медиа", a="dce", c=c, k="media")],
+        [btn(f"Кнопки ({len(template.get('rows', []))})", a="dce", c=c, k="buttons")],
+        [btn("Предпросмотр", a="dcp", c=c)],
+        [btn("Лимит, наказание и лог", a="sec", c=c, k="mod"),
+         btn("Текст предупреждения", a="txi", c=c, k="mod.warn")],
+        [btn("Антиспам", a="sec", c=c, k="spam")],
+        [btn("« Назад", a="chat", c=c)],
+    ])
+    status = "Подключён к привязанному каналу." if linked else "Режим выключен. Настройки можно задать заранее."
+    missing = "\nДля публикации добавь текст, статью, медиа или кнопки." if not discussion.has_content(template) else ""
+    return (f"<b>💬 Комментарии канала</b>\n{status}\n\n"
+            "Удаление и предупреждения за сообщения вне веток включаются отдельно. "
+            "Предупреждения используют общий счётчик группы. Метки /бот общие для всех чатов Мегаптицы. "
+            "Шаблон применяется к новым постам." + missing), kb(rows)
 
 
 async def section_view(c: int, sec: str):
@@ -446,6 +485,62 @@ async def on_button(cb: CallbackQuery, callback_data: P, state: FSMContext, bot:
         view = await chat_view(c)
     elif a == "sec":
         view = await section_view(c, k)
+    elif a == "dcs":
+        view = await discussion_view(c)
+    elif a == "dcl":
+        try:
+            await discussion.set_channel(bot, c, not (await settings.get(c))["discussion_channel"])
+        except ValueError as exc:
+            return await cb.answer(str(exc), show_alert=True)
+        view = await discussion_view(c)
+    elif a == "dct" and k in DISCUSSION_TOGGLES:
+        s = await settings.get(c)
+        value = not s[k]
+        if value and s["discussion_channel"] and k in ("discussion_delete", "discussion_warn", "spambot_cmd"):
+            try:
+                await discussion.check_permissions(bot, c, {**s, k: value})
+            except ValueError as exc:
+                return await cb.answer(str(exc), show_alert=True)
+        await settings.put(c, k, value)
+        if k == "spambot_cmd":
+            await menu.sync_chat(bot, c)
+        view = await discussion_view(c)
+    elif a == "dcp":
+        template = (await settings.get(c))["discussion_template"] or {}
+        if not discussion.has_content(template):
+            return await cb.answer("Сначала настрой шаблон комментария.", show_alert=True)
+        try:
+            await discussion.send_template(bot, cb.from_user.id, template)
+        except TelegramAPIError:
+            return await cb.answer("Telegram не принял шаблон. Проверь текст, ссылки и медиа.", show_alert=True)
+        return await cb.answer()
+    elif a == "dce" and k in DISCUSSION_FIELDS:
+        s = await settings.get(c)
+        template = s["discussion_template"] or {}
+        if k == "reason":
+            hint = ("Отправь причину предупреждения обычным текстом. «-» вернёт исходную причину.\n\n"
+                    f"Сейчас: {escape(s['discussion_warn_reason'])}")
+        elif k == "buttons":
+            hint = ("Отправь кнопки в нужном порядке. Каждая строка — <code>Название | https://ссылка</code>. "
+                    "Можно дать ссылку на статью. «-» уберёт все кнопки.")
+            if template.get("rows"):
+                current = "\n".join(f"{label} | {url}" for label, url in template["rows"])
+                hint += "\n\nСейчас:\n" + escape(current[:3000])
+        elif k == "article":
+            hint = ("Отправь ссылку на статью, например Telegraph, или <code>Название | https://ссылка</code>. "
+                    "Без медиа Telegram может показать предпросмотр статьи. С медиа ссылка будет в подписи. "
+                    "«-» уберёт статью.")
+            if template.get("article"):
+                hint += "\n\nСейчас: " + escape(template["article"]["url"])
+        elif k == "media":
+            hint = ("Пришли одно фото, видео, GIF, файл, аудио или голосовое. Подпись задаётся в поле «Текст». "
+                    "«-» уберёт медиа.")
+        else:
+            hint = "Отправь текст первого комментария. Форматирование Telegram сохранится. «-» очистит текст."
+        await state.set_state(Form.discussion_value)
+        await state.update_data(c=c, k=k)
+        await cb.message.answer(hint, reply_markup=await _cancel(c, "dcs"))
+        return await cb.answer()
     elif a in ("tog", "cyc"):
         value = (await settings.get(c))[k]
         if a == "tog":
@@ -453,6 +548,12 @@ async def on_button(cb: CallbackQuery, callback_data: P, state: FSMContext, bot:
         else:
             opts = list(FIELDS[k][2])
             value = opts[(opts.index(value) + 1) % len(opts)]
+            current = await settings.get(c)
+            if k == "warn_action" and current["discussion_channel"] and current["discussion_warn"]:
+                try:
+                    await discussion.check_permissions(bot, c, {**current, k: value})
+                except ValueError as exc:
+                    return await cb.answer(str(exc), show_alert=True)
         await settings.put(c, k, value)
         if k in ("cmd_events", "cmd_rules", "cmd_notes", "cmd_custom", "helpers", "achievements", "spambot_cmd", "games"):
             await menu.sync_chat(bot, c)
@@ -617,6 +718,46 @@ async def _form_chat(message: Message, state: FSMContext, bot: Bot):
     return data
 
 
+@router.message(Form.discussion_value)
+async def on_discussion_value(message: Message, state: FSMContext, bot: Bot):
+    data = await _form_chat(message, state, bot)
+    if not data:
+        return
+    c, k = data["c"], data["k"]
+    raw = (message.text or "").strip()
+    if not raw and k != "media":
+        return await message.answer("Отправь текст или «-» для сброса.")
+    if k == "reason":
+        reason = settings.DEFAULTS["discussion_warn_reason"] if raw == "-" else raw
+        if len(reason.encode("utf-16-le")) // 2 > 3500:
+            return await message.answer("Причина должна быть не длиннее 3500 символов.")
+        await settings.put(c, "discussion_warn_reason", reason)
+    else:
+        template = dict((await settings.get(c))["discussion_template"] or {})
+        try:
+            if k == "buttons":
+                template["rows"] = [] if raw == "-" else discussion.parse_buttons(raw)
+            elif k == "article":
+                template["article"] = None if raw == "-" else discussion.parse_article(raw)
+            elif k == "media":
+                media = serialize(message) if raw != "-" else None
+                if raw != "-" and (message.media_group_id or not media or media["kind"] in {"text", "sticker"}):
+                    return await message.answer("Пришли одно фото, видео, GIF, файл, аудио или голосовое.")
+                template["media"] = {key: media[key] for key in ("kind", "file")} if media else None
+            else:
+                template.update(text="" if raw == "-" else message.html_text, html=True)
+            if discussion.has_content(template):
+                await discussion.send_template(bot, message.chat.id, template)
+        except ValueError as exc:
+            return await message.answer(f"⚠️ {escape(str(exc))}")
+        except TelegramAPIError:
+            return await message.answer("Telegram не принял шаблон. Проверь длину текста, ссылки и медиа.")
+        await settings.put(c, "discussion_template", template if discussion.has_content(template) else None)
+    await state.clear()
+    text, markup = await discussion_view(c)
+    await message.answer("✅ Сохранено.\n\n" + text, reply_markup=markup)
+
+
 @router.message(Form.value)
 async def on_value(message: Message, state: FSMContext, bot: Bot):
     data = await _form_chat(message, state, bot)
@@ -659,7 +800,7 @@ async def on_item_name(message: Message, state: FSMContext, bot: Bot):
     if not name or (kind != "filter" and " " in name):
         return await message.answer("Нужен текст" + (" одним словом." if kind != "filter" else "."))
     if kind == "cmd" and (name in COMMANDS or name in SKY_NAMES or name in HELPER_NAMES or name in ACH_NAMES
-                          or name == "gameshere"):
+                          or name in {"gameshere", "comments", "commenttemplate"}):
         return await message.answer("Это имя занято встроенной командой, выбери другое.")
     await state.update_data(name=name)
     await state.set_state(Form.item_body)

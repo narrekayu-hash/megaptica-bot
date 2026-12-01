@@ -13,7 +13,7 @@ def _pick(*keys):
 # ключ: (название в панели, тип, параметры типа)
 FIELDS = {
     "warn_limit": ("Лимит варнов", "int", (1, 20)),
-    "warn_action": ("За лимит варнов", "enum", _pick("mute", "kick", "ban")),
+    "warn_action": ("За лимит варнов", "enum", {**_pick("mute", "kick", "ban"), "reset": "только сбросить счётчик"}),
     "mute_minutes": ("Срок авто-наказаний, мин", "int", (0, 525600)),
     "log_chat": ("Лог-чат", "chat", None),
     "antiflood": ("Антифлуд", "bool", None),
@@ -118,6 +118,11 @@ DEFAULTS = {
     "posts_link": True,
     "discussion_channel": 0,
     "discussion_template": None,
+    "discussion_autopost": True,
+    "discussion_delete": True,
+    "discussion_warn": True,
+    "discussion_warn_public": True,
+    "discussion_warn_reason": "Сообщение вне комментариев. Открой пост в канале и нажми «Комментировать».",
     "post_rules": [],     # {channel, title, tag, thread, since}: посты с тегом копируются в тему
     "texts": {},          # ключ текста -> свой вариант (см. bot/texts.py)
     "panel_users": {},    # кому владелец дал доступ к панели: id (строкой) -> имя
