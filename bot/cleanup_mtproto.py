@@ -1,6 +1,7 @@
 """Обычные MTProto-запросы для обхода и проверки участников супергруппы."""
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 from telethon import TelegramClient, errors, functions, types, utils
@@ -11,6 +12,22 @@ from .config import config
 
 class Unavailable(Exception):
     """Функция отключена, сессия недействительна или группа недоступна с этой сессии."""
+
+
+@dataclass(frozen=True)
+class ParticipantsPage:
+    member_ids: tuple[int | None, ...]
+    users: list[types.User]
+
+
+def participant_id(participant) -> int | None:
+    if isinstance(participant, types.ChannelParticipantLeft):
+        return None
+    if isinstance(participant, types.ChannelParticipantBanned):
+        if not participant.left and isinstance(participant.peer, types.PeerUser):
+            return participant.peer.user_id
+        return None
+    return getattr(participant, "user_id", None)
 
 
 def configured() -> bool:
@@ -89,15 +106,15 @@ class TelegramParticipants:
         # Telegram позволяет ботам использовать 0 без кэша. В БД не нужен хэш от старой MTProto-сессии.
         return 0 if self.bot_mode else user.access_hash
 
-    async def page(self, channel, offset: int, limit: int):
+    async def page(self, channel, offset: int, limit: int) -> ParticipantsPage:
         result = await self.client(functions.channels.GetParticipantsRequest(
-            channel=channel, filter=types.ChannelParticipantsRecent(), offset=offset, limit=limit, hash=0))
+            channel=channel, filter=types.ChannelParticipantsSearch(""), offset=offset, limit=limit, hash=0))
         if not isinstance(result, types.channels.ChannelParticipants):
             raise Unavailable("list")
         users = {u.id: u for u in result.users if isinstance(u, types.User) and not u.min}
         # Смещение соответствует строкам Telegram, а статистика — уникальным подтверждённым участникам.
-        ids = [getattr(row, "user_id", None) for row in result.participants]
-        return len(ids), [users[uid] for uid in ids if uid in users]
+        ids = tuple(participant_id(row) for row in result.participants)
+        return ParticipantsPage(ids, [users[uid] for uid in ids if uid in users])
 
     async def can_remove(self, channel) -> bool:
         result = await self.client(functions.channels.GetParticipantRequest(channel, types.InputPeerSelf()))
@@ -113,12 +130,10 @@ class TelegramParticipants:
         except (errors.UserNotParticipantError, errors.UserIdInvalidError, errors.PeerIdInvalidError):
             return False
         participant = response.participant
-        member = (isinstance(participant, types.ChannelParticipant)
-                  and participant.user_id == user_id) or (
-            isinstance(participant, types.ChannelParticipantBanned) and not participant.left
-            and isinstance(participant.peer, types.PeerUser) and participant.peer.user_id == user_id)
+        member = isinstance(participant, (types.ChannelParticipant, types.ChannelParticipantBanned))
         matches = [user for user in response.users if isinstance(user, types.User) and user.id == user_id]
-        return member and len(matches) == 1 and not matches[0].min and matches[0].deleted is True
+        return (member and participant_id(participant) == user_id and len(matches) == 1
+                and not matches[0].min and matches[0].deleted is True)
 
     async def remove(self, channel, user_id: int, access_hash: int):
         await self.client(functions.channels.EditBannedRequest(
