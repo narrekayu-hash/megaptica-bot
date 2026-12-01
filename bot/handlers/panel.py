@@ -147,10 +147,12 @@ async def discussion_view(c: int):
     ])
     status = "Подключён к привязанному каналу." if linked else "Режим выключен. Настройки можно задать заранее."
     missing = "\nДля публикации добавь текст, статью, медиа или кнопки." if not discussion.has_content(template) else ""
+    native = ("\nСейчас публикуется нативная статья с её оформлением и медиа. Кнопки под ней берутся из панели."
+              if (template.get("article") or {}).get("source") else "")
     return (f"<b>💬 Комментарии канала</b>\n{status}\n\n"
             "Удаление и предупреждения за сообщения вне веток включаются отдельно. "
             "Предупреждения используют общий счётчик группы. Метки /бот общие для всех чатов Мегаптицы. "
-            "Шаблон применяется к новым постам." + missing), kb(rows)
+            "Шаблон применяется к новым постам." + missing + native), kb(rows)
 
 
 async def section_view(c: int, sec: str):
@@ -527,11 +529,12 @@ async def on_button(cb: CallbackQuery, callback_data: P, state: FSMContext, bot:
                 current = "\n".join(f"{label} | {url}" for label, url in template["rows"])
                 hint += "\n\nСейчас:\n" + escape(current[:3000])
         elif k == "article":
-            hint = ("Отправь ссылку на статью, например Telegraph, или <code>Название | https://ссылка</code>. "
-                    "Без медиа Telegram может показать предпросмотр статьи. С медиа ссылка будет в подписи. "
-                    "«-» уберёт статью.")
-            if template.get("article"):
-                hint += "\n\nСейчас: " + escape(template["article"]["url"])
+            hint = ("Создай статью в редакторе Telegram и отправь её сюда сообщением. "
+                    "Мегаптица сохранит копию в этой личке. Оставь её здесь, чтобы бот мог публиковать статью. "
+                    "Для статьи на сайте можно прислать ссылку или <code>Название | https://ссылка</code>. "
+                    "«-» уберёт статью из шаблона.")
+            if article := template.get("article"):
+                hint += "\n\nСейчас: " + ("статья Telegram" if article.get("source") else escape(article["url"]))
         elif k == "media":
             hint = ("Пришли одно фото, видео, GIF, файл, аудио или голосовое. Подпись задаётся в поле «Текст». "
                     "«-» уберёт медиа.")
@@ -725,7 +728,10 @@ async def on_discussion_value(message: Message, state: FSMContext, bot: Bot):
         return
     c, k = data["c"], data["k"]
     raw = (message.text or "").strip()
-    if not raw and k != "media":
+    native_article = k == "article" and getattr(message, "rich_message", None) is not None
+    if not raw and k != "media" and not native_article:
+        if k == "article":
+            return await message.answer("Пришли статью из редактора Telegram, ссылку или «-» для сброса.")
         return await message.answer("Отправь текст или «-» для сброса.")
     if k == "reason":
         reason = settings.DEFAULTS["discussion_warn_reason"] if raw == "-" else raw
@@ -738,7 +744,10 @@ async def on_discussion_value(message: Message, state: FSMContext, bot: Bot):
             if k == "buttons":
                 template["rows"] = [] if raw == "-" else discussion.parse_buttons(raw)
             elif k == "article":
-                template["article"] = None if raw == "-" else discussion.parse_article(raw)
+                if native_article:
+                    template["article"] = {"source": {"chat_id": message.chat.id, "message_id": message.message_id}}
+                else:
+                    template["article"] = None if raw == "-" else discussion.parse_article(raw)
             elif k == "media":
                 media = serialize(message) if raw != "-" else None
                 if raw != "-" and (message.media_group_id or not media or media["kind"] in {"text", "sticker"}):
@@ -747,7 +756,9 @@ async def on_discussion_value(message: Message, state: FSMContext, bot: Bot):
             else:
                 template.update(text="" if raw == "-" else message.html_text, html=True)
             if discussion.has_content(template):
-                await discussion.send_template(bot, message.chat.id, template)
+                preview = await discussion.send_template(bot, message.chat.id, template)
+                if native_article:
+                    template["article"]["source"]["message_id"] = preview.message_id
         except ValueError as exc:
             return await message.answer(f"⚠️ {escape(str(exc))}")
         except TelegramAPIError:
