@@ -95,6 +95,11 @@ CREATE TABLE IF NOT EXISTS comment_ban_queue(
     PRIMARY KEY(source_id, user_id)
 );
 CREATE INDEX IF NOT EXISTS comment_ban_due ON comment_ban_queue(due);
+CREATE TABLE IF NOT EXISTS mirrored_comment_bans(
+    source_id INTEGER NOT NULL, destination_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL, expires INTEGER NOT NULL,
+    PRIMARY KEY(destination_id, user_id)
+);
 CREATE TABLE IF NOT EXISTS cleanup_candidates(
     run_id INTEGER NOT NULL, user_id INTEGER NOT NULL, access_hash INTEGER,
     state TEXT NOT NULL DEFAULT 'pending', PRIMARY KEY(run_id, user_id)

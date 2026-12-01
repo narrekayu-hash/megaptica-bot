@@ -8,13 +8,21 @@ from aiogram.types import ChatMemberBanned
 
 with patch.dict(os.environ, {"BOT_TOKEN": "123456:unused", "OWNER_IDS": "1"}):
     from bot import ban_sync
+    from bot.db import Database
 
 
 class BanSyncTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.bot = SimpleNamespace(id=1, get_chat=AsyncMock(), get_chat_member=AsyncMock(),
-                                   ban_chat_member=AsyncMock())
+                                   ban_chat_member=AsyncMock(return_value=True),
+                                   unban_chat_member=AsyncMock(return_value=True))
         self.user = SimpleNamespace(id=12)
+
+    async def asyncSetUp(self):
+        self.store = Database()
+        await self.store.connect(":memory:")
+        self.addAsyncCleanup(self.store.close)
+        self.enterContext(patch.object(ban_sync, "db", self.store))
 
     def banned(self, until):
         return ChatMemberBanned.model_validate({
@@ -25,7 +33,8 @@ class BanSyncTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_observes_bans_by_another_admin_only_in_main_chat(self):
         event = SimpleNamespace(chat=SimpleNamespace(type="supergroup", id=-1001, username="ThatGameChat"),
-                                from_user=SimpleNamespace(id=74), new_chat_member=self.banned(0))
+                                from_user=SimpleNamespace(id=74), old_chat_member=SimpleNamespace(status="member"),
+                                new_chat_member=self.banned(0))
         update = SimpleNamespace(update_id=50, chat_member=event)
         next_handler = AsyncMock()
         with patch.object(ban_sync.db, "execute", new_callable=AsyncMock) as execute:
@@ -43,6 +52,36 @@ class BanSyncTests(unittest.IsolatedAsyncioTestCase):
                     SimpleNamespace(status="member"), SimpleNamespace(status=status, user=self.user)]
                 await ban_sync.apply_ban(self.bot, -1001, -1002, self.user.id)
         self.bot.ban_chat_member.assert_not_awaited()
+        self.bot.unban_chat_member.assert_not_awaited()
+
+    async def test_unban_removes_a_recorded_ban(self):
+        self.bot.get_chat_member.side_effect = [SimpleNamespace(status="left"), self.banned(0)]
+        await ban_sync.apply_ban(self.bot, -1001, -1002, self.user.id)
+        unbanned = SimpleNamespace(status="left", user=self.user)
+        event = SimpleNamespace(chat=SimpleNamespace(type="supergroup", id=-1001, username=ban_sync.SOURCE),
+                                old_chat_member=self.banned(0), new_chat_member=unbanned)
+        with patch.object(ban_sync.time, "time", return_value=100):
+            await ban_sync.ObserveBans()(AsyncMock(), SimpleNamespace(chat_member=event, update_id=51),
+                                       {"bot": self.bot})
+        self.assertIsNotNone(await self.store.one("SELECT 1 FROM comment_ban_queue WHERE update_id=51"))
+        self.bot.get_chat.return_value = SimpleNamespace(id=-1001, type="supergroup")
+        self.bot.get_chat_member.side_effect = [self.banned(0), unbanned]
+        with patch.object(ban_sync, "verified_destination", AsyncMock(return_value=-1002)):
+            await ban_sync.drain(self.bot)
+        self.bot.unban_chat_member.assert_awaited_once_with(-1002, self.user.id, only_if_banned=True)
+        self.assertIsNone(await self.store.one("SELECT 1 FROM mirrored_comment_bans"))
+
+    async def test_preserves_bans_changed_by_a_comment_admin(self):
+        self.bot.get_chat_member.side_effect = [SimpleNamespace(status="left"), self.banned(0)]
+        await ban_sync.apply_ban(self.bot, -1001, -1002, self.user.id)
+        event = SimpleNamespace(
+            chat=SimpleNamespace(type="supergroup", id=-1002, username=ban_sync.DISCUSSION_USERNAME),
+            from_user=SimpleNamespace(id=74), old_chat_member=self.banned(0), new_chat_member=self.banned(0))
+        await ban_sync.ObserveBans()(AsyncMock(), SimpleNamespace(chat_member=event, update_id=52),
+                                   {"bot": self.bot})
+        self.bot.get_chat_member.side_effect = [self.banned(0)]
+        await ban_sync.apply_ban(self.bot, -1001, -1002, self.user.id)
+        self.bot.unban_chat_member.assert_not_awaited()
 
     async def test_permanent_and_temporary_bans_keep_their_duration(self):
         now = 1_800_000_000

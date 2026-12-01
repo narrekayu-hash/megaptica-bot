@@ -18,7 +18,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from .. import antibot, spamscore
+from .. import antibot, ban_sync, spamscore
 from ..actions import MARKER_NAMES, delete_recent, log, remove, spam_ban
 from ..db import db
 from ..texts import t
@@ -201,6 +201,7 @@ async def on_review(cb: CallbackQuery, callback_data: Rev, bot: Bot):
         if d.a == "ban":
             _, problem = await delete_recent(bot, d.c, d.u, [d.m])
             await bot.ban_chat_member(d.c, d.u, revoke_messages=True)
+            await ban_sync.forget_ban(d.c, d.u)
             await spamscore.learn(text, spam=True)
             done = await t(d.c, "guard.done_ban") + problem
         else:
