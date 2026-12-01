@@ -46,9 +46,16 @@ _warn_locks = [asyncio.Lock() for _ in range(32)]
 def parse_template(raw: str) -> dict:
     text, separator, buttons = raw.replace("\r\n", "\n").partition("\n---\n")
     text = text.strip()
-    rows = []
     if not separator or not 1 <= len(text.encode("utf-16-le")) // 2 <= 4096:
         raise ValueError("Нужен текст комментария до 4096 символов и строка «---» перед кнопками.")
+    rows = parse_buttons(buttons)
+    if not rows:
+        raise ValueError("Добавь хотя бы одну кнопку.")
+    return {"text": text, "rows": rows}
+
+
+def parse_buttons(buttons: str) -> list:
+    rows = []
     for line in buttons.splitlines():
         if not line.strip():
             continue
@@ -59,15 +66,45 @@ def parse_template(raw: str) -> dict:
                 or parsed.scheme not in {"https", "http", "tg"} or any(c.isspace() for c in url)):
             raise ValueError("Укажи название кнопки и полную ссылку через «|».")
         rows.append([label, url])
-    if not rows:
-        raise ValueError("Добавь хотя бы одну кнопку.")
-    return {"text": text, "rows": rows}
+    return rows
 
 
-def template_buttons(template: dict) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=label, url=url)] for label, url in template["rows"]
-    ])
+def template_options(template: dict) -> dict:
+    rows = template.get("rows", [])
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=label, url=url)] for label, url in rows
+    ]) if rows else None
+    return {"reply_markup": markup, "parse_mode": "HTML" if template.get("html") else None}
+
+
+async def check_permissions(bot: Bot, chat_id: int, choices: dict):
+    try:
+        member = await bot.get_chat_member(chat_id, bot.id)
+    except TelegramAPIError as exc:
+        raise ValueError("Не удалось проверить права бота в группе.") from exc
+    if member.status != "administrator":
+        raise ValueError("Сначала назначь бота администратором группы.")
+    if (choices["discussion_delete"] or choices["spambot_cmd"]) and not member.can_delete_messages:
+        raise ValueError("Дай боту право удалять сообщения или выключи удаление и команду /бот.")
+    restrict = choices["spambot_cmd"] or (choices["discussion_warn"] and choices["warn_action"] != "reset")
+    if restrict and not member.can_restrict_members:
+        raise ValueError("Дай боту право блокировать участников для /бот и наказаний за лимит предупреждений.")
+
+
+async def set_channel(bot: Bot, chat_id: int, enabled: bool):
+    if not enabled:
+        await settings.put(chat_id, "discussion_channel", 0)
+        _links.pop(chat_id, None)
+        return
+    try:
+        group = await bot.get_chat(chat_id)
+    except TelegramAPIError as exc:
+        raise ValueError("Не удалось проверить группу. Убедись, что бот добавлен в неё.") from exc
+    if group.type != "supergroup" or not group.linked_chat_id or group.is_forum:
+        raise ValueError("Эта супергруппа должна быть привязана к каналу через «Обсуждение».")
+    await check_permissions(bot, chat_id, await settings.get(chat_id))
+    await settings.put(chat_id, "discussion_channel", group.linked_chat_id)
+    _links[chat_id] = (group.linked_chat_id, time.monotonic() + 300)
 
 
 @router.message(Command("comments"))
@@ -77,29 +114,22 @@ async def configure(message: Message, command: CommandObject, bot: Bot):
     chat_id = message.chat.id
     mode = (command.args or "status").strip().lower()
     if mode == "off":
-        await settings.put(chat_id, "discussion_channel", 0)
-        _links.pop(chat_id, None)
+        await set_channel(bot, chat_id, False)
         return await message.reply("Режим комментариев выключен.")
     if mode == "status":
         current = await settings.get(chat_id)
         enabled = "включён" if current["discussion_channel"] else "выключен"
-        template = "сохранён" if current["discussion_template"] else "выключен"
-        return await message.reply(f"Режим комментариев {enabled}. Шаблон {template}.\n"
-                                   "/comments on — включить · /comments off — выключить")
+        return await message.reply(f"Режим комментариев {enabled}. "
+                                   "Все настройки — в личке: /start → группа → «💬 Комментарии канала».")
     if mode != "on":
         return await message.reply("/comments on · /comments off · /comments status")
 
-    group = await bot.get_chat(chat_id)
-    if not group.linked_chat_id or group.is_forum:
-        return await message.reply("Эта супергруппа должна быть привязана к каналу через «Обсуждение».")
-    member = await bot.get_chat_member(chat_id, bot.id)
-    if not getattr(member, "can_delete_messages", False) or not getattr(member, "can_restrict_members", False):
-        return await message.reply("Сначала дай боту права удалять сообщения и блокировать участников.")
-    await settings.put(chat_id, "spambot_cmd", True)
-    await settings.put(chat_id, "discussion_channel", group.linked_chat_id)
-    _links[chat_id] = (group.linked_chat_id, time.monotonic() + 300)
-    return await message.reply("Режим комментариев и команда /бот включены. "
-                               "Шаблон первого комментария задаётся через /commenttemplate.")
+    try:
+        await set_channel(bot, chat_id, True)
+    except ValueError as exc:
+        return await message.reply(str(exc))
+    return await message.reply("Режим комментариев включён. "
+                               "Все настройки — в личке: /start → группа → «💬 Комментарии канала».")
 
 
 @router.message(Command("commenttemplate"))
@@ -110,18 +140,19 @@ async def set_template(message: Message, command: CommandObject):
     if not raw:
         return await message.reply(TEMPLATE_HELP, parse_mode=None)
     if raw.lower() == "off":
-        await settings.put(message.chat.id, "discussion_template", None)
+        await settings.put(message.chat.id, "discussion_autopost", False)
         return await message.reply("Автокомментарий выключен.")
     try:
         template = parse_template(raw)
     except ValueError as exc:
         return await message.reply(f"⚠️ {exc}\n\n{TEMPLATE_HELP}", parse_mode=None)
     try:
-        await message.reply(template["text"], reply_markup=template_buttons(template), parse_mode=None)
+        await message.reply(template["text"], **template_options(template))
     except TelegramAPIError as exc:
         log.warning("Telegram не принял шаблон комментария: %s", exc)
         return await message.reply("Telegram не принял шаблон. Проверь текст и ссылки.")
     await settings.put(message.chat.id, "discussion_template", template)
+    await settings.put(message.chat.id, "discussion_autopost", True)
     await message.reply("Шаблон сохранён для новых постов.")
 
 
@@ -131,9 +162,9 @@ async def post_first(bot: Bot, root: Message, template: dict, key: str):
         return
     try:
         await bot.send_message(
-            chat_id, template["text"], parse_mode=None,
+            chat_id, template["text"],
             reply_parameters=ReplyParameters(message_id=root.message_id, allow_sending_without_reply=False),
-            reply_markup=template_buttons(template),
+            **template_options(template),
         )
     except TelegramAPIError:
         await db.seen_del(chat_id, 0, FIRST, key)
@@ -154,10 +185,16 @@ async def on_forward(bot: Bot, message: Message, template: dict):
         await asyncio.sleep(0.7)
         root = min(_albums[key], key=lambda part: part.message_id)
         current = await settings.get(root.chat.id)
-        if root.sender_chat and current["discussion_channel"] == root.sender_chat.id and current["discussion_template"]:
-            await post_first(bot, root, current["discussion_template"], f"album:{message.media_group_id}")
+        template = active_template(current)
+        if root.sender_chat and current["discussion_channel"] == root.sender_chat.id and template:
+            await post_first(bot, root, template, f"album:{message.media_group_id}")
     finally:
         _albums.pop(key, None)
+
+
+def active_template(current: dict):
+    template = current["discussion_template"]
+    return template if current["discussion_autopost"] and template and template.get("text") else None
 
 
 async def outside_comments(message: Message) -> bool:
@@ -193,16 +230,18 @@ class CommentsOnly(BaseMiddleware):
 
         chat_id, user, sender = event.chat.id, event.from_user, event.sender_chat
         current = await settings.get(chat_id)
-        channel, template = current["discussion_channel"], current["discussion_template"]
+        channel = current["discussion_channel"]
         if not channel:
             return await handler(event, data)
 
         bot: Bot = data["bot"]
         if event.is_automatic_forward:
+            template = active_template(current)
             if template and sender and sender.id == channel:
                 await on_forward(bot, event, template)
             return await handler(event, data)
-        if (event.content_type not in USER_CONTENT or not await outside_comments(event)
+        delete, issue_warn = current["discussion_delete"], current["discussion_warn"]
+        if (not (delete or issue_warn) or event.content_type not in USER_CONTENT or not await outside_comments(event)
                 or not await still_linked(bot, chat_id, channel)):
             return await handler(event, data)
 
@@ -210,19 +249,20 @@ class CommentsOnly(BaseMiddleware):
         if (sender and sender.id == chat_id) or (not sender and user and (
                 user.is_bot or await is_admin(bot, chat_id, user.id))):
             return await handler(event, data)
-        try:
-            if not await event.delete():
+        if delete:
+            try:
+                if not await event.delete():
+                    return
+            except TelegramAPIError as exc:
+                log.warning("Не удалось удалить сообщение вне комментариев в %s: %s", chat_id, exc)
                 return
-        except TelegramAPIError as exc:
-            log.warning("Не удалось удалить сообщение вне комментариев в %s: %s", chat_id, exc)
-            return
         # Сообщение от имени канала можно удалить, но его автора Telegram не раскрывает.
-        if not user or sender:
-            return
-        if event.media_group_id and not await db.seen_add(
-                chat_id, user.id, WARNED_ALBUM, event.media_group_id, event.date.timestamp()):
-            return
-        async with _warn_locks[hash((chat_id, user.id)) % len(_warn_locks)]:
-            await warn(bot, event.chat, user.id, user_mention(user),
-                       "Сообщение вне комментариев. Открой пост в канале и нажми «Комментировать».")
+        if issue_warn and user and not sender:
+            if not event.media_group_id or await db.seen_add(
+                    chat_id, user.id, WARNED_ALBUM, event.media_group_id, event.date.timestamp()):
+                async with _warn_locks[hash((chat_id, user.id)) % len(_warn_locks)]:
+                    await warn(bot, event.chat, user.id, user_mention(user), current["discussion_warn_reason"],
+                               public=current["discussion_warn_public"])
+        if not delete:
+            return await handler(event, data)
 
