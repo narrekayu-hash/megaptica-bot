@@ -250,22 +250,28 @@ class Cleanup:
             "UPDATE cleanup_runs SET total=NULL,checked=0,found=0,complete=0,problem=NULL WHERE id=?", run_id)
         before = await self.retry(run_id, lambda: self.bot.get_chat_member_count(chat_id))
         total, offset, found, complete = before, 0, 0, True
-        list_error = False
+        problem = None
         seen: set[int] = set()
+        returned: set[int] = set()
+        pages = set()
         last_edit = 0.0
         await db.execute("UPDATE cleanup_runs SET total=? WHERE id=?", before, run_id)
         try:
             while True:
-                size, users = await self.retry(run_id, lambda: self.transport.page(channel, offset, PAGE_SIZE))
+                page = await self.retry(run_id, lambda: self.transport.page(channel, offset, PAGE_SIZE))
+                size = len(page.member_ids)
                 if not size:
                     break
+                signature = tuple(sorted(uid for uid in page.member_ids if uid is not None))
+                repeated = bool(signature) and signature in pages
+                checked_before = len(seen)
+                pages.add(signature)
+                returned.update(signature)
                 entries = []
-                new = 0
-                for user in users:
+                for user in page.users:
                     if user.id in seen:
                         continue
                     seen.add(user.id)
-                    new += 1
                     if user.deleted is True:
                         entries.append((run_id, user.id, self.transport.candidate_hash(user)))
                 if entries:
@@ -278,21 +284,30 @@ class Cleanup:
                     await self.report_progress(run_id)
                     last_edit = time.monotonic()
                 offset += size
-                if not new:
-                    complete = False
+                if repeated and len(seen) == checked_before:
+                    problem = "repeated"
+                    break
+                if not signature and offset >= before + PAGE_SIZE:
+                    problem = "profiles"
                     break
                 await asyncio.sleep(0.25)
         except (Unavailable, mt_errors.RPCError):
-            list_error = True
-            complete = False
+            problem = "list"
         try:
             total = await self.retry(run_id, lambda: self.bot.get_chat_member_count(chat_id))
         except (TelegramBadRequest, TelegramForbiddenError):
             complete = False
-        complete = complete and len(seen) == before == total
+            problem = problem or "count"
+        complete = complete and problem is None and len(seen) == before == total
         status = "done" if not found else "clean" if row["automatic"] else "confirm"
         timestamp = now()
-        problem = "list" if list_error else None if complete else "partial"
+        if not complete and problem is None:
+            if total != before:
+                problem = "changed"
+            elif returned - seen:
+                problem = "profiles"
+            else:
+                problem = "partial"
         await db.execute(
             "UPDATE cleanup_runs SET status=?,total=?,checked=?,found=?,complete=?,scanned_at=?,"
             "finished=?,problem=? WHERE id=? AND status='scan'", status, total, len(seen), found, int(complete), timestamp,
@@ -383,6 +398,8 @@ def summary(row) -> str:
         lines.append(f"Прогресс: {percent}%")
     if row["scanned_at"]:
         lines.append("Охват: полный по счётчику Telegram." if row["complete"] else "Охват: частичное сканирование.")
+        if not row["complete"] and row["total"] is not None and row["checked"] < row["total"]:
+            lines.append(f"Осталось без проверки по счётчику Telegram: {number(row['total'] - row['checked'])}.")
     if row["dry_run"]:
         lines.append("Тестовый режим. Удалений не будет.")
     if status in ("clean", "done", "cancelled", "failed") and (row["found"] or row["automatic"]):
@@ -393,6 +410,11 @@ def summary(row) -> str:
     problem = {"session": "Проверь параметры MTProto на хостинге.",
                "group": "Telegram не дал MTProto-доступ к этой супергруппе. Можно настроить пользовательскую сессию.",
                "list": "Telegram не отдал весь список. Проверь права бота или попробуй пользовательскую сессию.",
+               "partial": "Telegram закончил выдачу раньше, чем были проверены все участники.",
+               "profiles": "Для части участников Telegram не вернул полные данные аккаунта.",
+               "repeated": "Telegram повторил страницу списка. Проверка остановлена на доступных данных.",
+               "changed": "Число участников изменилось во время сканирования.",
+               "count": "Не удалось повторно сверить число участников с Telegram.",
                "rights": "Проверь право блокировать участников у администратора и аккаунта, подключённого через MTProto.",
                "temporary": "Временная ошибка. Бот продолжит автоматически.",
                "flood": "Telegram ограничил частоту запросов. Бот ждёт указанный сервером срок.",

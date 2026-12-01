@@ -11,7 +11,7 @@ from telethon import errors, functions, types
 with patch.dict(os.environ, {"BOT_TOKEN": "123456:unused", "OWNER_IDS": "1"}):
     from bot import __main__ as app
     from bot import cleanup_jobs as jobs
-    from bot.cleanup_mtproto import TelegramParticipants, Unavailable, configured
+    from bot.cleanup_mtproto import ParticipantsPage, TelegramParticipants, Unavailable, configured
     from bot.db import db
 
 
@@ -122,6 +122,19 @@ class CleanupSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.verify(access_hash=0), "skipped")
         self.assertEqual(self.writes(), [])
 
+    async def test_scan_includes_restricted_members_and_skips_accounts_that_left(self):
+        rights = types.ChatBannedRights(until_date=None, send_messages=True)
+        restricted = types.ChannelParticipantBanned(types.PeerUser(12), 1, None, rights)
+        left = types.ChannelParticipantBanned(types.PeerUser(13), 1, None, rights, left=True)
+        self.api.client.return_value = types.channels.ChannelParticipants(
+            2, [restricted, left], [], [types.User(id=12, deleted=True), types.User(id=13, deleted=True)])
+        page = await self.api.page(self.channel, 0, 200)
+        self.assertEqual(page.member_ids, (12, None))
+        self.assertEqual([user.id for user in page.users], [12])
+        request = self.api.client.await_args.args[0]
+        self.assertIsInstance(request.filter, types.ChannelParticipantsSearch)
+        self.assertEqual(request.filter.q, "")
+
 
 class CleanupStorageTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -141,8 +154,9 @@ class CleanupStorageTests(unittest.IsolatedAsyncioTestCase):
         run_id = await self.service.create(-1001, 21, True, target=(21, 100))
         self.assertIsNone(await self.service.create(-1001, 22, False))
         self.service.transport.page = AsyncMock(side_effect=[
-            (2, [types.User(id=12, deleted=True, access_hash=999), types.User(id=13, deleted=False)]),
-            (0, []),
+            ParticipantsPage((12, 13), [types.User(id=12, deleted=True, access_hash=999),
+                                         types.User(id=13, deleted=False)]),
+            ParticipantsPage((), []),
         ])
         await self.service.scan(await jobs.current(run_id), object())
         row = await jobs.current(run_id)
@@ -209,7 +223,7 @@ class CleanupStorageTests(unittest.IsolatedAsyncioTestCase):
 
         async def page(_, offset, limit):
             ids = range(offset + 1, min(offset + limit, 10_000) + 1)
-            return len(ids), [types.User(id=uid, deleted=uid in {2, 9_999}) for uid in ids]
+            return ParticipantsPage(tuple(ids), [types.User(id=uid, deleted=uid in {2, 9_999}) for uid in ids])
 
         self.service.transport.page = AsyncMock(side_effect=page)
         with patch.object(jobs.asyncio, "sleep", new=AsyncMock()):
@@ -219,3 +233,17 @@ class CleanupStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((row["checked"], row["found"], row["complete"]), (10_000, 2, 1))
         ids = await db.all("SELECT user_id FROM cleanup_candidates WHERE run_id=? ORDER BY user_id", run_id)
         self.assertEqual([row["user_id"] for row in ids], [2, 9_999])
+
+    async def test_missing_user_object_does_not_stop_later_pages(self):
+        run_id = await self.service.create(-1001, 21, True)
+        self.bot.get_chat_member_count.return_value = 2
+        self.service.transport.page = AsyncMock(side_effect=[
+            ParticipantsPage((12,), []),
+            ParticipantsPage((13,), [types.User(id=13, deleted=True)]),
+            ParticipantsPage((), []),
+        ])
+        with patch.object(jobs.asyncio, "sleep", new=AsyncMock()):
+            await self.service.scan(await jobs.current(run_id), object())
+        row = await jobs.current(run_id)
+        self.assertEqual((row["checked"], row["found"], row["problem"]), (1, 1, "profiles"))
+        self.assertIn("Осталось без проверки по счётчику Telegram: 1.", jobs.summary(row))
