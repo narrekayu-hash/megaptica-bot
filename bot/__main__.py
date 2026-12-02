@@ -8,7 +8,7 @@ from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import ErrorEvent
 
-from . import ban_sync, handlers, menu
+from . import ban_sync, comment_pins, handlers, menu
 from .config import config
 from .cleanup_jobs import Cleanup
 from .db import db
@@ -40,6 +40,8 @@ async def main():
     await db.connect(config.db_path)
     bot = Bot(config.token, default=DefaultBotProperties(parse_mode=ParseMode.HTML, link_preview_is_disabled=True))
     dp = Dispatcher(storage=MemoryStorage())
+    pins = comment_pins.CommentPins()
+    dp.update.outer_middleware(pins)
     dp.update.outer_middleware(ban_sync.ObserveBans())
     dp.update.outer_middleware(discussion.ObserveDiscussion())
     cleanup_service = Cleanup(bot, cleanup_panel.edit_progress)
@@ -59,6 +61,7 @@ async def main():
     copies = asyncio.create_task(backups())
     cleanup_scheduler = asyncio.create_task(cleanup_service.scheduler())
     comment_bans = asyncio.create_task(ban_sync.run(bot))
+    comment_pin_cleanup = asyncio.create_task(pins.run(bot))
     try:
         await dp.start_polling(bot, allowed_updates=UPDATES)
     finally:
@@ -70,7 +73,8 @@ async def main():
         copies.cancel()
         cleanup_scheduler.cancel()
         comment_bans.cancel()
-        await asyncio.gather(cleanup_scheduler, comment_bans, return_exceptions=True)
+        comment_pin_cleanup.cancel()
+        await asyncio.gather(cleanup_scheduler, comment_bans, comment_pin_cleanup, return_exceptions=True)
         await cleanup_service.close()
         await spamscore.flush()
         await db.close()
