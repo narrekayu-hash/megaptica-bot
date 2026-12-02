@@ -25,7 +25,7 @@ from .moderation import COMMANDS, HELP
 from .achievements import NAMES as ACH_NAMES
 from .minigames import G as GameButton
 from .helpers import NAMES as HELPER_NAMES
-from .sky import NAMES as SKY_NAMES
+from .sky import NAMES as SKY_NAMES, REMINDER_MEDIA_KINDS
 
 router = Router(name="panel")
 router.message.filter(F.chat.type == "private")
@@ -66,6 +66,7 @@ class P(CallbackData, prefix="p"):
 
 class Form(StatesGroup):
     discussion_value = State()
+    sky_media = State()
     value = State()
     topic = State()
     item_name = State()
@@ -191,9 +192,25 @@ async def section_view(c: int, sec: str):
                                           callback_data=GameButton(a="list", c=c).pack())])
         lines.append("\nИгру запускает и ведёт тот, кто нажал «▶️ Запустить»: ему же приходят на проверку фото "
                      "«Стоп-кадра». Если бота перезапустить посреди игры, она прервётся.")
+    if sec == "sky":
+        rows.append([btn("🖼 Медиа напоминаний", a="skm", c=c)])
     rows.append([btn("« Назад", a="chat", c=c)])
     return (f"<b>{title}</b>\n\n" + "\n".join(lines) +
             "\n\n✅/❌ и варианты переключаются нажатием, остальное бот попросит прислать."), kb(rows)
+
+
+async def sky_media_view(c: int, *, shards: bool = False):
+    media = (await settings.get(c))["sky_reminder_media"]
+    labels = sky.MAP_NAMES if shards else {key: event[0] for key, event in sky.REGULAR.items()}
+    rows = [[btn(f"{'✅ ' if key in media else ''}{label}", a="skme", c=c, k=key)]
+            for key, label in labels.items()]
+    if shards:
+        rows.append([btn("« Назад", a="skm", c=c)])
+        return "<b>🖼 Медиа для осколков</b>\nВыбери место падения.", kb(rows)
+    count = sum(key in media for key in sky.MAP_NAMES)
+    rows.extend([[btn(f"☄️ Осколки по местам ({count}/{len(sky.MAP_NAMES)})", a="skm", c=c, k="shards")],
+                 [btn("« Назад", a="sec", c=c, k="sky")]])
+    return "<b>🖼 Медиа напоминаний</b>\nВыбери событие.", kb(rows)
 
 
 async def list_view(c: int, kind: str):
@@ -503,6 +520,14 @@ async def on_button(cb: CallbackQuery, callback_data: P, state: FSMContext, bot:
         view = await chat_view(c)
     elif a == "sec":
         view = await section_view(c, k)
+    elif a == "skm":
+        view = await sky_media_view(c, shards=k == "shards")
+    elif a == "skme" and (k in sky.REGULAR or k in sky.MAP_NAMES):
+        label = sky.MAP_NAMES[k] if k in sky.MAP_NAMES else sky.REGULAR[k][0]
+        await state.set_state(Form.sky_media)
+        await state.update_data(c=c, k=k)
+        view = (f"<b>{escape(label)}</b>\nПришли одно фото, видео или GIF. Чтобы убрать сохранённое медиа, отправь «-».",
+                kb([[btn("« Назад", a="skm", c=c, k="shards" if k in sky.MAP_NAMES else "")]]))
     elif a == "dcs":
         view = await discussion_view(c)
     elif a == "dcl":
@@ -777,6 +802,27 @@ async def on_discussion_value(message: Message, state: FSMContext, bot: Bot):
         await settings.put(c, "discussion_template", template if discussion.has_content(template) else None)
     await state.clear()
     text, markup = await discussion_view(c)
+    await message.answer("✅ Сохранено.\n\n" + text, reply_markup=markup)
+
+
+@router.message(Form.sky_media)
+async def on_sky_media(message: Message, state: FSMContext, bot: Bot):
+    data = await _form_chat(message, state, bot)
+    if not data:
+        return
+    c, k = data["c"], data["k"]
+    remove = (message.text or "").strip() == "-"
+    item = None if remove else serialize(message)
+    if not remove and (message.media_group_id or not item or item["kind"] not in REMINDER_MEDIA_KINDS):
+        return await message.answer("Пришли одно фото, видео или GIF либо «-», чтобы убрать медиа.")
+    media = dict((await settings.get(c))["sky_reminder_media"])
+    if remove:
+        media.pop(k, None)
+    else:
+        media[k] = {"kind": item["kind"], "file": item["file"]}
+    await settings.put(c, "sky_reminder_media", media)
+    await state.clear()
+    text, markup = await sky_media_view(c, shards=k in sky.MAP_NAMES)
     await message.answer("✅ Сохранено.\n\n" + text, reply_markup=markup)
 
 

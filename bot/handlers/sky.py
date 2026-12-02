@@ -4,7 +4,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot, Router
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Filter
 from aiogram.types import Message
 
@@ -17,6 +17,7 @@ from .content import answer_privately
 router = Router(name="sky")
 logger = logging.getLogger(__name__)
 NAMES = {"events": "events", "события": "events", "sky": "events", "skyhere": "here"}
+REMINDER_MEDIA_KINDS = {"photo", "video", "animation"}
 
 
 SHARD_FALL = datetime(2026, 11, 25, 9, 48, tzinfo=timezone.utc)
@@ -82,6 +83,20 @@ async def reminder_text(chat_id: int, key: str, start: datetime, info, now: date
 _sent = {}  # (чат, событие, начало) -> когда отправили; чтобы не повторяться
 
 
+async def send_reminder(bot: Bot, chat_id: int, key: str, info, text: str, config: dict):
+    thread = int(config["sky_topic"]) or None
+    media = config["sky_reminder_media"].get(info.map if key == "shard" else key)
+    if media and media["kind"] in REMINDER_MEDIA_KINDS:
+        kind = media["kind"]
+        try:
+            return await getattr(bot, f"send_{kind}")(chat_id, **{kind: media["file"]}, caption=text,
+                                                     message_thread_id=thread)
+        except (TelegramBadRequest, TelegramForbiddenError) as exc:
+            logger.warning("Не удалось приложить медиа к напоминанию Sky в %s (%s)", chat_id,
+                           type(exc).__name__)
+    return await bot.send_message(chat_id, text, message_thread_id=thread)
+
+
 async def tick(bot: Bot, now: datetime):
     for row in await db.all("SELECT chat_id FROM chats WHERE active=1"):
         chat_id = row["chat_id"]
@@ -103,8 +118,8 @@ async def tick(bot: Bot, now: datetime):
                 continue
             _sent[mark] = now
             try:
-                msg = await bot.send_message(chat_id, await reminder_text(chat_id, key, start, info, now, s["sky_tz"]),
-                                             message_thread_id=int(s["sky_topic"]) or None)
+                text = await reminder_text(chat_id, key, start, info, now, s["sky_tz"])
+                msg = await send_reminder(bot, chat_id, key, info, text, s)
             except TelegramAPIError as e:
                 logger.warning("Не удалось отправить напоминание Sky в %s: %s", chat_id, e)
                 continue
