@@ -109,6 +109,7 @@ DEFAULTS = {
     "sky_shard": True,
     "sky_reset": False,
     "sky_cleanup": True,
+    "sky_reminder_media": {},
     "autoban_days": 3,
     "spam_level": "normal",
     "cas": True,
