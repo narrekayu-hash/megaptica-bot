@@ -27,7 +27,7 @@ _topics = {}                 # (chat_id, тема) -> название, чтоб
 
 
 def topic_key(m: Message) -> int:
-    return m.message_thread_id if m.is_topic_message else 0
+    return thread_of(m) or 0
 
 
 async def remember_topic(m: Message):
@@ -61,7 +61,7 @@ def _allowed(url: str, whitelist) -> bool:
     return any(host == d or host.endswith("." + d) for d in whitelist)
 
 
-async def tell_author(bot: Bot, m: Message, text: str, short_key: str, kind: str, left: str = ""):
+async def tell_author(bot: Bot, m: Message, text: str, short_key: str | None, kind: str, left: str = ""):
     """Сообщает автору так, чтобы видел только он, и возвращает текст удалённого сообщения.
 
     Основной путь — эфемерное сообщение в теме. Запасные: ЛС, а если и туда нельзя — короткая
@@ -73,7 +73,7 @@ async def tell_author(bot: Bot, m: Message, text: str, short_key: str, kind: str
         return
     _slow_notified[key] = now
     original = m.text or m.caption
-    if original:
+    if original and short_key:
         text += (f"\n{await t(m.chat.id, 'topic.original')}\n"
                  f"<blockquote expandable>{escape(original[:3500])}</blockquote>")
     try:
@@ -86,10 +86,11 @@ async def tell_author(bot: Bot, m: Message, text: str, short_key: str, kind: str
     try:
         await bot.send_message(m.from_user.id, where + text)
     except TelegramForbiddenError:
-        with suppress(TelegramAPIError):
-            hint = await bot.send_message(m.chat.id, await t(m.chat.id, short_key, user=user_mention(m.from_user), left=left),
-                                          message_thread_id=thread_of(m))
-            later(5, hint.delete())
+        if short_key:
+            with suppress(TelegramAPIError):
+                hint = await bot.send_message(m.chat.id, await t(m.chat.id, short_key, user=user_mention(m.from_user), left=left),
+                                              message_thread_id=thread_of(m))
+                later(5, hint.delete())
     except TelegramAPIError as e:
         log.warning("Не удалось предупредить автора: %s", e)
 
@@ -136,6 +137,12 @@ class Antispam(BaseMiddleware):
                 await bot.delete_message(event.chat.id, event.message_id)
             return await handler(event, data)
         try:
+            if action == "topic_mute":
+                if await bot.delete_message(event.chat.id, event.message_id):
+                    notice = (f"🔇 В этой теме нельзя писать. Осталось {fmt_duration(reason)}."
+                              if reason else "🔇 В этой теме нельзя писать до снятия ограничения модератором.")
+                    await tell_author(bot, event, notice, None, "topic_mute")
+                return
             if action == "guard":
                 return await guard.punish(bot, event, reason)
             if action == "slow":
@@ -163,6 +170,15 @@ class Antispam(BaseMiddleware):
         user = m.from_user
         if user is None or await is_admin(bot, chat.id, user.id):
             return None
+
+        if chat.is_forum:
+            now = int(time.time())
+            mute = await db.one(
+                "SELECT until_at FROM topic_mutes WHERE chat_id=? AND thread_id=? AND user_id=? "
+                "AND (until_at IS NULL OR until_at>?)", chat.id, topic_key(m), user.id, now)
+            if mute is not None:
+                until = mute["until_at"]
+                return "topic_mute", until - now if until is not None else None, []
 
         if not self.edited:
             antibot.remember(chat.id, user.id, m.message_id)

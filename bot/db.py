@@ -71,6 +71,11 @@ CREATE TABLE IF NOT EXISTS sky_shard_reminders(
     chat_id INTEGER PRIMARY KEY,
     message_id INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS topic_mutes(
+    chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+    until_at INTEGER,
+    PRIMARY KEY (chat_id, thread_id, user_id)
+);
 CREATE TABLE IF NOT EXISTS cleanup_settings(
     chat_id INTEGER PRIMARY KEY, actor_id INTEGER NOT NULL, period TEXT,
     next_at INTEGER, dry_run INTEGER NOT NULL DEFAULT 1

@@ -1,5 +1,6 @@
 from contextlib import suppress
 from html import escape
+from time import time
 
 from aiogram import Bot, Router
 from aiogram.dispatcher.event.bases import SkipHandler
@@ -14,6 +15,7 @@ from ..texts import t
 from ..db import db
 from ..utils import (can_restrict, default_permissions, ephemeral, fmt_duration, later, is_admin, is_moderator, mention, parse_duration, send_content,
                      thread_of, user_mention)
+from .antispam import topic_key
 
 router = Router(name="moderation")
 
@@ -34,10 +36,12 @@ COMMANDS = {
     "get": "get",
     "bot": "spambot", "бот": "spambot", "спамбот": "spambot",
     "timer": "timer", "таймер": "timer", "slowmode": "timer",
+    "topicmute": "topic_mute", "тема_мут": "topic_mute",
+    "topicunmute": "topic_unmute", "тема_размут": "topic_unmute",
 }
 PUBLIC = {"rules", "notes", "get"}
 # эти команды работают только со «/» или «!», чтобы случайное «бот ...» в ответе никого не забанило
-PREFIX_ONLY = {"spambot"}
+PREFIX_ONLY = {"spambot", "topic_mute", "topic_unmute"}
 
 HELP = """<b>Команды модерации</b> (ответом на сообщение, или с @username / ID):
 /ban [время] [причина] — бан (бан)
@@ -57,6 +61,8 @@ HELP = """<b>Команды модерации</b> (ответом на сооб
 /skyhere — присылать в эту тему напоминания о событиях Sky (<code>/skyhere off</code> — выключить)
 /gameshere — проводить в этой теме мини-игры (<code>/gameshere off</code> — убрать тему); сами игры собираются и запускаются в панели
 /timer 30s — таймер в текущей теме форума, <code>/timer 0</code> — выключить (таймер)
+/тема_мут [время] — запретить писать в текущей теме, без времени — до ручного снятия
+/тема_размут — снять запрет в текущей теме
 
 Время: <code>30m</code>, <code>2h</code>, <code>3d</code>, <code>1w</code> или <code>30м</code>, <code>2ч</code>, <code>3д</code>, <code>1н</code>. Без времени — навсегда.
 Команды работают с <code>/</code>, с <code>!</code> и русскими словами без знака.
@@ -150,6 +156,8 @@ async def _moderate(message: Message, bot: Bot, cmd: str, args: str, plain: bool
 
     if cmd == "help":
         return await message.reply(HELP)
+    if cmd in {"topic_mute", "topic_unmute"} and not chat.is_forum:
+        return await message.reply("Эта команда работает в группах с темами.")
     if cmd == "timer":
         if not chat.is_forum:
             return await message.reply("Таймеры по темам работают только в чатах с темами.")
@@ -182,6 +190,27 @@ async def _moderate(message: Message, bot: Bot, cmd: str, args: str, plain: bool
             raise SkipHandler
         return await message.reply(await t(chat.id, "mod.no_target"))
     uid, name, rest = target
+    if cmd == "topic_unmute":
+        if rest:
+            return await message.reply("Ответь <code>/тема_размут</code> на сообщение участника или укажи его @username / ID.")
+        await db.execute("DELETE FROM topic_mutes WHERE chat_id=? AND thread_id=? AND user_id=?",
+                         chat.id, topic_key(message), uid)
+        return await message.reply(f"🔊 {name} может снова писать в этой теме.")
+    if cmd == "topic_mute":
+        if uid == bot.id or await is_admin(bot, chat.id, uid):
+            return await message.reply(await t(chat.id, "mod.immune"))
+        seconds = parse_duration(rest) if rest and len(rest) <= 32 else None
+        if rest and (not seconds or seconds >= 10**12):
+            return await message.reply("Укажи один положительный срок, например <code>2ч</code>, или оставь срок пустым.")
+        member = await bot.get_chat_member(chat.id, bot.id)
+        if not getattr(member, "can_delete_messages", False):
+            return await message.reply("Дай Мегаптице право удалять сообщения в группе.")
+        until = int(time()) + seconds if seconds else None
+        await db.execute("INSERT INTO topic_mutes(chat_id, thread_id, user_id, until_at) VALUES (?, ?, ?, ?) "
+                         "ON CONFLICT(chat_id, thread_id, user_id) DO UPDATE SET until_at=excluded.until_at",
+                         chat.id, topic_key(message), uid, until)
+        duration = f"на {fmt_duration(seconds)}" if seconds else "до ручного снятия"
+        return await message.reply(f"🔇 {name} не может писать в этой теме {duration}.")
     by = "анонимный админ" if message.sender_chat else user_mention(message.from_user)
     s = await settings.get(chat.id)
 
