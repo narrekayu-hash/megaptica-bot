@@ -8,7 +8,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramFor
 from aiogram.filters import Filter
 from aiogram.types import Message
 
-from .. import settings, sky
+from .. import settings, shard_cards, sky
 from ..db import db
 from ..texts import t
 from ..utils import is_moderator, later
@@ -92,9 +92,11 @@ async def send_reminder(bot: Bot, chat_id: int, key: str, info, text: str, confi
     if media and media["kind"] in REMINDER_MEDIA_KINDS:
         kind = media["kind"]
         try:
-            return await getattr(bot, f"send_{kind}")(chat_id, **{kind: media["file"]}, caption=text,
+            file = (await asyncio.to_thread(shard_cards.load_photo, media["archive_photo"])
+                    if "archive_photo" in media else media["file"])
+            return await getattr(bot, f"send_{kind}")(chat_id, **{kind: file}, caption=text,
                                                      message_thread_id=thread)
-        except (TelegramBadRequest, TelegramForbiddenError) as exc:
+        except (TelegramBadRequest, TelegramForbiddenError, OSError, ValueError) as exc:
             logger.warning("Не удалось приложить медиа к напоминанию Sky в %s (%s)", chat_id,
                            type(exc).__name__)
     return await bot.send_message(chat_id, text, message_thread_id=thread)
@@ -143,6 +145,10 @@ async def tick(bot: Bot, now: datetime):
 
 
 async def scheduler(bot: Bot):
+    try:
+        await shard_cards.import_archive(bot)
+    except Exception:
+        logger.exception("Не удалось загрузить пакет карточек осколков")
     while True:
         try:
             await tick(bot, datetime.now(timezone.utc))
