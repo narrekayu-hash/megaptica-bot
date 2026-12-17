@@ -85,7 +85,10 @@ _sent = {}  # (чат, событие, начало) -> когда отправ�
 
 async def send_reminder(bot: Bot, chat_id: int, key: str, info, text: str, config: dict):
     thread = int(config["sky_topic"]) or None
-    media = config["sky_reminder_media"].get(info.map if key == "shard" else key)
+    if key == "shard":
+        slots = sky.shard_media_keys(info.map)
+        key = next(iter(slots.values())) if len(slots) == 1 else slots.get(info.schedule)
+    media = config["sky_reminder_media"].get(key)
     if media and media["kind"] in REMINDER_MEDIA_KINDS:
         kind = media["kind"]
         try:

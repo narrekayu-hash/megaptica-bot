@@ -124,6 +124,11 @@ SHARD_GROUPS = [
 REWARD_OVERRIDE = {"forest.end": 2.5, "valley.dreams": 2.5, "forest.tree": 3.5, "vault.jelly": 3.5}
 
 
+def shard_media_keys(place: str) -> dict[int, str]:
+    schedules = [index for index, (_, _, _, places, _) in enumerate(SHARD_GROUPS) if place in places]
+    return {index: f"{place}/{index}" if len(schedules) > 1 else place for index in schedules}
+
+
 @dataclass
 class Shard:
     day: date
@@ -133,6 +138,7 @@ class Shard:
     map: str
     reward: float | None
     occurrences: list  # [(начало, приземление, конец)] в UTC
+    schedule: int | None = None
 
     @property
     def place(self) -> str:
@@ -161,7 +167,7 @@ def shard_for_day(day: date) -> Shard:
     else:
         occ = [(s, s + LAND, s + END) for s in (first + interval * i for i in range(3))]
     return Shard(day, wd not in no_days, red, REALMS[realm_idx], shard_map,
-                 REWARD_OVERRIDE.get(shard_map, reward) if red else None, occ)
+                 REWARD_OVERRIDE.get(shard_map, reward) if red else None, occ, schedule=group)
 
 
 def next_shard(now: datetime) -> Shard:
