@@ -68,7 +68,8 @@ def next_regular(key: str, now: datetime) -> datetime:
 
 # --- осколки (порт sky-shards) ---
 LAND = timedelta(minutes=8, seconds=40)   # приземление после начала
-END = timedelta(hours=4)                  # конец после начала
+END = timedelta(hours=4)                  # конец чёрного осколка после начала
+RED_END = timedelta(hours=3)
 REALMS = ["prairie", "forest", "valley", "wasteland", "vault"]
 # Названия как в русской версии игры (словарь Sky Studio: Base.lproj ↔ ru.lproj). В скобках — английское из sky-shards
 # и ключ строки игры; где точного ключа нет, взято ближайшее игровое название места.
@@ -114,7 +115,7 @@ SHARD_GROUPS = [
      ["prairie.butterfly", "forest.brook", "valley.rink", "wasteland.temple", "vault.starlight"], None),
     ({7, 1}, timedelta(hours=8), timedelta(hours=2, minutes=10),
      ["prairie.village", "forest.boneyard", "valley.rink", "wasteland.battlefield", "vault.starlight"], None),
-    ({1, 2}, timedelta(hours=6), timedelta(hours=7, minutes=40),
+    ({1, 2}, timedelta(hours=6), timedelta(hours=1, minutes=40),
      ["prairie.cave", "forest.end", "valley.dreams", "wasteland.graveyard", "vault.jelly"], 2),
     ({2, 3}, timedelta(hours=6), timedelta(hours=2, minutes=20),
      ["prairie.bird", "forest.tree", "valley.dreams", "wasteland.crab", "vault.jelly"], 2.5),
@@ -165,7 +166,8 @@ def shard_for_day(day: date) -> Shard:
             land = landing + interval * i
             occ.append((land - LAND, land, land + END))
     else:
-        occ = [(s, s + LAND, s + END) for s in (first + interval * i for i in range(3))]
+        duration = RED_END if red else END
+        occ = [(s, s + LAND, s + duration) for s in (first + interval * i for i in range(4 if red else 3))]
     return Shard(day, wd not in no_days, red, REALMS[realm_idx], shard_map,
                  REWARD_OVERRIDE.get(shard_map, reward) if red else None, occ, schedule=group)
 
@@ -173,7 +175,7 @@ def shard_for_day(day: date) -> Shard:
 def next_shard(now: datetime) -> Shard:
     """Ближайший день с осколками, у которого ещё не закончилось последнее извержение."""
     day = now.astimezone(SKY_TZ).date()
-    for i in range(14):
+    for i in range(-1, 14):
         info = shard_for_day(day + timedelta(days=i))
         if info.has_shard and now < info.occurrences[-1][2]:
             return info

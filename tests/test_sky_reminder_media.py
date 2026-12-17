@@ -2,13 +2,16 @@ import os
 import unittest
 from datetime import date, timedelta
 from types import SimpleNamespace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
+from zipfile import ZipFile
 
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import SendPhoto
 
 with patch.dict(os.environ, {"BOT_TOKEN": "123456:unused", "OWNER_IDS": "1"}):
-    from bot import sky
+    from bot import shard_cards, sky
     from bot.handlers.sky import send_reminder
 
 
@@ -64,3 +67,33 @@ class SkyReminderMediaTests(unittest.IsolatedAsyncioTestCase):
         result = await send_reminder(self.bot, -1001, "geyser", None, "Гейзер", self.settings)
         self.bot.send_message.assert_awaited_once_with(-1001, "Гейзер", message_thread_id=12)
         self.assertIs(result, self.bot.send_message.return_value)
+
+    def test_winter_red_shards_have_four_windows(self):
+        examples = (("12:48", "18:48", "00:48", "06:48"),
+                    ("13:28", "19:28", "01:28", "07:28"),
+                    ("14:38", "20:38", "02:38", "08:38"))
+        start = date(2026, 12, 1)
+        shards = [sky.shard_for_day(start + timedelta(days=delta)) for delta in range(31)]
+        for schedule, expected in enumerate(examples, start=2):
+            shard = next(item for item in shards if item.schedule == schedule and item.has_shard)
+            self.assertEqual(tuple(sky.clock(land, "Europe/Moscow") for _, land, _ in shard.occurrences), expected)
+            self.assertTrue(all(end - begin == timedelta(hours=3) for begin, _, end in shard.occurrences))
+        self.assertEqual(len(next(item for item in shards if not item.red).occurrences), 3)
+
+    async def test_archive_replaces_only_its_own_settings(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / shard_cards.ARCHIVE_NAME
+            with ZipFile(path, "w") as archive:
+                archive.writestr("valley.rink/0.jpg", b"new")
+                archive.writestr("valley.rink/9.jpg", b"unknown")
+            chat = SimpleNamespace(type="supergroup", id=-1001, username=shard_cards.SOURCE)
+            bot = SimpleNamespace(get_chat=AsyncMock(return_value=chat))
+            before = {"geyser": {"kind": "photo", "file": "keep"},
+                      "valley.rink/0": {"kind": "photo", "file": "replace"}}
+            with (patch.object(shard_cards, "archive_path", return_value=path),
+                  patch.object(shard_cards.settings, "get", AsyncMock(return_value={"sky_reminder_media": before})),
+                  patch.object(shard_cards.settings, "put", AsyncMock()) as put):
+                await shard_cards.import_archive(bot)
+            self.assertEqual(put.await_args_list[0].args, (-1001, "sky_reminder_media", {
+                "geyser": before["geyser"], "valley.rink/0": {"kind": "photo", "archive_photo": "valley.rink/0.jpg"},
+            }))
