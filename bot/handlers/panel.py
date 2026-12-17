@@ -1,6 +1,6 @@
 import re
 from contextlib import suppress
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from html import escape
 
@@ -205,12 +205,55 @@ async def sky_media_view(c: int, *, shards: bool = False):
     rows = [[btn(f"{'✅ ' if key in media else ''}{label}", a="skme", c=c, k=key)]
             for key, label in labels.items()]
     if shards:
+        rows = []
+        for place, label in labels.items():
+            slots = sky.shard_media_keys(place)
+            saved = sum(key in media for key in slots.values())
+            suffix = f" ({saved}/{len(slots)})" if len(slots) > 1 else (" ✅" if saved else "")
+            rows.append([btn(label + suffix, a="skms" if len(slots) > 1 else "skme", c=c, k=place)])
         rows.append([btn("« Назад", a="skm", c=c)])
         return "<b>🖼 Медиа для осколков</b>\nВыбери место падения.", kb(rows)
-    count = sum(key in media for key in sky.MAP_NAMES)
-    rows.extend([[btn(f"☄️ Осколки по местам ({count}/{len(sky.MAP_NAMES)})", a="skm", c=c, k="shards")],
+    slots = [key for place in sky.MAP_NAMES for key in sky.shard_media_keys(place).values()]
+    count = sum(key in media for key in slots)
+    rows.extend([[btn(f"☄️ Осколки по местам ({count}/{len(slots)})", a="skm", c=c, k="shards")],
                  [btn("« Назад", a="sec", c=c, k="sky")]])
     return "<b>🖼 Медиа напоминаний</b>\nВыбери событие.", kb(rows)
+
+
+async def shard_media_view(c: int, place: str):
+    s = await settings.get(c)
+    media = s["sky_reminder_media"]
+    slots = sky.shard_media_keys(place)
+    examples = {}
+    today = datetime.now(sky.SKY_TZ).date()
+    for offset in range(93):
+        shard = sky.shard_for_day(today + timedelta(days=offset))
+        if shard.has_shard and shard.map == place:
+            examples.setdefault(shard.schedule, shard)
+        if len(examples) == len(slots):
+            break
+    zone = ZoneInfo(s["sky_tz"])
+    rows = []
+    for schedule, key in slots.items():
+        example = examples.get(schedule)
+        if example:
+            landings = [land.astimezone(zone) for _, land, _ in example.occurrences]
+            times = " / ".join(land.strftime("%H:%M") for land in landings)
+            label = f"{landings[0]:%d.%m} · {times}"
+        else:
+            _, interval, start, _, _ = sky.SHARD_GROUPS[schedule]
+            label = f"{int(start.total_seconds()) // 60} мин от сброса · каждые {int(interval.total_seconds()) // 3600} ч"
+        rows.append([btn(f"{'✅ ' if key in media else ''}{label}", a="skme", c=c, k=key)])
+    rows.append([btn("« Назад", a="skm", c=c, k="shards")])
+    return (f"<b>{escape(sky.MAP_NAMES[place])}</b>\nВыбери расписание. На кнопках ближайшие даты и время "
+            f"приземления по часовому поясу {escape(sky.ZONES[s['sky_tz']])}.", kb(rows))
+
+
+async def sky_media_parent(c: int, key: str):
+    place, slash, _ = key.partition("/")
+    if slash:
+        return await shard_media_view(c, place)
+    return await sky_media_view(c, shards=place in sky.MAP_NAMES)
 
 
 async def list_view(c: int, kind: str):
@@ -522,12 +565,30 @@ async def on_button(cb: CallbackQuery, callback_data: P, state: FSMContext, bot:
         view = await section_view(c, k)
     elif a == "skm":
         view = await sky_media_view(c, shards=k == "shards")
-    elif a == "skme" and (k in sky.REGULAR or k in sky.MAP_NAMES):
-        label = sky.MAP_NAMES[k] if k in sky.MAP_NAMES else sky.REGULAR[k][0]
-        await state.set_state(Form.sky_media)
-        await state.update_data(c=c, k=k)
-        view = (f"<b>{escape(label)}</b>\nПришли одно фото, видео или GIF. Чтобы убрать сохранённое медиа, отправь «-».",
-                kb([[btn("« Назад", a="skm", c=c, k="shards" if k in sky.MAP_NAMES else "")]]))
+    elif a == "skms" and k in sky.MAP_NAMES:
+        view = await shard_media_view(c, k)
+    elif a in {"skme", "skmc"}:
+        place, slash, _ = k.partition("/")
+        if k not in sky.REGULAR and k not in sky.shard_media_keys(place).values():
+            return await cb.answer()
+        media = dict((await settings.get(c))["sky_reminder_media"])
+        if a == "skmc":
+            if not slash or place not in media:
+                return await cb.answer("Старое медиа недоступно.", show_alert=True)
+            media[k] = media[place]
+            await settings.put(c, "sky_reminder_media", media)
+            view = await sky_media_parent(c, k)
+        else:
+            label = sky.MAP_NAMES[place] if place in sky.MAP_NAMES else sky.REGULAR[k][0]
+            await state.set_state(Form.sky_media)
+            await state.update_data(c=c, k=k)
+            rows = []
+            if slash and place in media:
+                rows.append([btn("Использовать старое медиа места", a="skmc", c=c, k=k)])
+            rows.append([btn("« Назад", a="skms" if slash else "skm", c=c,
+                             k=place if slash else "shards" if place in sky.MAP_NAMES else "")])
+            view = (f"<b>{escape(label)}</b>\nПришли одно фото, видео или GIF. Чтобы убрать медиа, отправь «-».",
+                    kb(rows))
     elif a == "dcs":
         view = await discussion_view(c)
     elif a == "dcl":
@@ -822,7 +883,7 @@ async def on_sky_media(message: Message, state: FSMContext, bot: Bot):
         media[k] = {"kind": item["kind"], "file": item["file"]}
     await settings.put(c, "sky_reminder_media", media)
     await state.clear()
-    text, markup = await sky_media_view(c, shards=k in sky.MAP_NAMES)
+    text, markup = await sky_media_parent(c, k)
     await message.answer("✅ Сохранено.\n\n" + text, reply_markup=markup)
 
 
