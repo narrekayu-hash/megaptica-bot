@@ -4,6 +4,7 @@
 от своего имени и запоминает в таблице reposts, какая копия какому посту соответствует.
 """
 import asyncio
+import json
 import logging
 import re
 from collections import defaultdict
@@ -13,7 +14,7 @@ from html import escape
 from aiogram import Bot, Router
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import (Chat, InlineKeyboardMarkup, InputMediaAnimation, InputMediaAudio, InputMediaDocument,
-                           InputMediaPhoto, InputMediaVideo, LinkPreviewOptions, Message)
+                           InputMediaPhoto, InputMediaVideo, LinkPreviewOptions, Message, ReplyParameters)
 
 from .. import settings
 from ..actions import log
@@ -51,7 +52,7 @@ def _length(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2  # Telegram считает длину в единицах UTF-16
 
 
-async def body(chat_id: int, m: Message, footer: bool = True) -> str:
+async def body(chat_id: int, m: Message, footer: bool = True, *, limit: int | None = None) -> str:
     """Текст копии: оформление поста и ссылка на оригинал, если она помещается."""
     raw = m.text or m.caption
     html = m.html_text if raw else ""
@@ -60,7 +61,8 @@ async def body(chat_id: int, m: Message, footer: bool = True) -> str:
         return html
     line = await t(chat_id, "post.footer", channel=escape(m.chat.title or ""))
     line = re.sub(r"</?a\b[^>]*>", "", line)  # вся строка и так ссылка
-    limit = CAPTION_LIMIT if m.caption else TEXT_LIMIT
+    if limit is None:
+        limit = CAPTION_LIMIT if m.caption else TEXT_LIMIT
     if _length(raw) + _length(re.sub(r"<[^>]+>", "", line)) + 2 > limit:
         return html
     return f'{html}\n\n<a href="{escape(url)}">{line}</a>'
@@ -106,16 +108,110 @@ async def _save(channel, post_id, target, message_id, tag, album, media):
                      channel, post_id, target[0], target[1], message_id, tag, album or "", media)
 
 
-async def _send_copy(bot: Bot, m: Message, target) -> int:
+def long_caption(m: Message) -> bool:
+    return bool(m.caption and _length(m.caption) > CAPTION_LIMIT)
+
+
+def _chunks(text: str):
+    start = length = 0
+    for index, char in enumerate(text):
+        size = 1 if ord(char) <= 0xFFFF else 2
+        if length + size > TEXT_LIMIT:
+            yield text[start:index]
+            start, length = index, 0
+        length += size
+    if start < len(text):
+        yield text[start:]
+
+
+async def _caption_parts(chat_id, message_id):
+    row = await db.one("SELECT parts FROM repost_caption_parts WHERE chat_id=? AND message_id=?", chat_id, message_id)
+    return json.loads(row["parts"]) if row else []
+
+
+async def _remove_caption_parts(bot, chat_id, message_id):
+    ids = await _caption_parts(chat_id, message_id)
+    if ids:
+        await bot.delete_messages(chat_id, ids)
+        await db.execute("DELETE FROM repost_caption_parts WHERE chat_id=? AND message_id=?", chat_id, message_id)
+
+
+async def _send_caption_text(bot, m, target, message_id, footer):
     chat_id, thread = target
-    text = await body(chat_id, m)
+    text = await body(chat_id, m, footer, limit=TEXT_LIMIT)
+    chunks = [text] if _length(m.caption) <= TEXT_LIMIT else [escape(chunk) for chunk in _chunks(m.caption)]
+    previous = await _caption_parts(chat_id, message_id)
+    current, created = [], []
+    try:
+        for index, chunk in enumerate(chunks):
+            markup = buttons(m) if index == 0 else None
+            if index < len(previous):
+                part_id = previous[index]
+                try:
+                    await bot.edit_message_text(chunk, chat_id=chat_id, message_id=part_id,
+                                                reply_markup=markup, link_preview_options=LinkPreviewOptions(is_disabled=True))
+                    current.append(part_id)
+                    continue
+                except TelegramBadRequest as exc:
+                    if "not modified" in exc.message.lower():
+                        current.append(part_id)
+                        continue
+                    if "not found" not in exc.message.lower():
+                        raise
+            part = await bot.send_message(
+                chat_id, chunk, message_thread_id=thread or None, disable_notification=True,
+                reply_parameters=ReplyParameters(message_id=message_id, allow_sending_without_reply=True),
+                reply_markup=markup, link_preview_options=LinkPreviewOptions(is_disabled=True))
+            current.append(part.message_id)
+            created.append(part.message_id)
+        if len(previous) > len(chunks):
+            await bot.delete_messages(chat_id, previous[len(chunks):])
+    except TelegramAPIError:
+        if created:
+            with suppress(TelegramAPIError):
+                await bot.delete_messages(chat_id, created)
+        raise
+    await db.execute("INSERT OR REPLACE INTO repost_caption_parts VALUES(?, ?, ?)", chat_id, message_id,
+                     json.dumps(current))
+
+
+def _media_options(m: Message, kind: str) -> dict:
+    return ({"show_caption_above_media": m.show_caption_above_media, "has_spoiler": m.has_media_spoiler}
+            if kind in ("photo", "video", "animation") else {})
+
+
+async def _send_copy(bot: Bot, m: Message, target, *, footer: bool = True) -> int:
+    chat_id, thread = target
+    text = await body(chat_id, m, footer)
     if m.text:
         sent = await bot.send_message(chat_id, text, message_thread_id=thread or None, disable_notification=True,
                                       link_preview_options=preview(m), reply_markup=buttons(m))
         return sent.message_id
-    sent = await bot.copy_message(chat_id, m.chat.id, m.message_id, message_thread_id=thread or None,
-                                  caption=text or None, show_caption_above_media=m.show_caption_above_media,
-                                  disable_notification=True, reply_markup=buttons(m))
+    separate = long_caption(m)
+    media = media_of(m)
+    options = dict(message_thread_id=thread or None, disable_notification=True,
+                   reply_markup=None if separate else buttons(m))
+    if separate and media:
+        kind, file_id, _ = media
+        sent = await getattr(bot, f"send_{kind}")(chat_id, **{kind: file_id}, **_media_options(m, kind), **options)
+    else:
+        try:
+            sent = await bot.copy_message(chat_id, m.chat.id, m.message_id,
+                                          caption="" if separate else text or None,
+                                          show_caption_above_media=m.show_caption_above_media, **options)
+        except TelegramBadRequest as exc:
+            if not media or "not forwarded" not in exc.message.lower():
+                raise
+            kind, file_id, _ = media
+            sent = await getattr(bot, f"send_{kind}")(chat_id, **{kind: file_id}, caption=text or None,
+                                                     **_media_options(m, kind), **options)
+    if separate:
+        try:
+            await _send_caption_text(bot, m, target, sent.message_id, footer)
+        except TelegramAPIError:
+            with suppress(TelegramAPIError):
+                await bot.delete_message(chat_id, sent.message_id)
+            raise
     return sent.message_id
 
 
@@ -131,16 +227,73 @@ async def _publish_album(bot: Bot, channel: int, album: str, known: dict, target
     parts = await db.all("SELECT post_id, caption, media FROM channel_albums WHERE channel_id=? AND album=? "
                          "ORDER BY post_id", channel, album)
     ids = [p["post_id"] for p in parts]
-    sent = await bot.copy_messages(chat_id, channel, ids, message_thread_id=thread or None, disable_notification=True)
-    if len(sent) != len(ids):  # часть альбома удалили на канале: не понять, какая копия какому посту соответствует
-        logger.warning("Альбом %s канала %s скопирован не полностью: %s из %s", album, channel, len(sent), len(ids))
-    for part, copy in zip(parts, sent):
-        await _save(channel, part["post_id"], target, copy.message_id, tag, album, part["media"])
-        holder = known.get(part["post_id"]) if part["caption"] else None
-        if holder:  # copy_messages не умеет менять подпись, ссылку на оригинал дописываем отдельно
+    holder_id = next((p["post_id"] for p in parts if p["caption"]), None)
+    options = dict(message_thread_id=thread or None, disable_notification=True)
+    sent = []
+    if not any(long_caption(m) for m in known.values()):
+        try:
+            sent = await bot.copy_messages(chat_id, channel, ids, **options)
+        except TelegramBadRequest:
+            pass
+        if sent and len(sent) != len(ids):
+            # Telegram не возвращает номера оригиналов для частичной копии.
+            await bot.delete_messages(chat_id, [m.message_id for m in sent])
+            sent = []
+        if sent:
+            for part, copy in zip(parts, sent):
+                await _save(channel, part["post_id"], target, copy.message_id, tag, album, part["media"])
+            if holder_id in known:
+                holder = known[holder_id]
+                with suppress(TelegramAPIError):
+                    await bot.edit_message_caption(chat_id=chat_id, message_id=sent[ids.index(holder_id)].message_id,
+                                                   caption=await body(chat_id, holder))
+            return
+
+    media_group = []
+    for post_id in ids:
+        message = known.get(post_id)
+        media = media_of(message) if message else None
+        if not media or media[0] == "animation":
+            break
+        kind, file_id, _ = media
+        caption = None if long_caption(message) else await body(chat_id, message, post_id == holder_id)
+        media_group.append(INPUT_MEDIA[kind](media=file_id, caption=caption or None, **_media_options(message, kind)))
+    if len(media_group) == len(ids) and len(ids) >= 2:
+        try:
+            sent = await bot.send_media_group(chat_id, media_group, **options)
+        except TelegramBadRequest:
+            sent = []
+    if sent:
+        try:
+            for post_id, copy in zip(ids, sent, strict=True):
+                message = known[post_id]
+                if long_caption(message):
+                    await _send_caption_text(bot, message, target, copy.message_id, post_id == holder_id)
+        except TelegramAPIError:
+            for copy in sent:
+                with suppress(TelegramAPIError):
+                    await _remove_caption_parts(bot, chat_id, copy.message_id)
             with suppress(TelegramAPIError):
-                await bot.edit_message_caption(chat_id=chat_id, message_id=copy.message_id,
-                                               caption=await body(chat_id, holder))
+                await bot.delete_messages(chat_id, [copy.message_id for copy in sent])
+            raise
+        for part, copy in zip(parts, sent, strict=True):
+            await _save(channel, part["post_id"], target, copy.message_id, tag, album, part["media"])
+        return
+
+    failure = None
+    for part in parts:
+        post_id = part["post_id"]
+        try:
+            if post_id in known:
+                copy_id = await _send_copy(bot, known[post_id], target, footer=post_id == holder_id)
+            else:
+                copy_id = (await bot.copy_message(chat_id, channel, post_id, **options)).message_id
+        except TelegramBadRequest as exc:
+            failure = failure or exc
+            continue
+        await _save(channel, post_id, target, copy_id, tag, album, part["media"])
+    if failure:
+        raise failure
 
 
 async def _update(bot: Bot, row, m: Message, footer: bool):
@@ -148,36 +301,44 @@ async def _update(bot: Bot, row, m: Message, footer: bool):
     chat_id, message_id = row["chat_id"], row["message_id"]
     text = await body(chat_id, m, footer)
     media = media_of(m)
+    separate = long_caption(m)
+    caption = "" if separate else text or None
+    markup = None if separate else buttons(m)
     try:
         if m.text and row["media"]:
             # с картинки на чистый текст копию не переделать: Telegram умеет только наоборот
+            target = (chat_id, row["thread_id"])
+            copy_id = await _send_copy(bot, m, target, footer=footer)
+            await _remove_caption_parts(bot, chat_id, message_id)
             with suppress(TelegramAPIError):
                 await bot.delete_messages(chat_id, [message_id])
-            target = (chat_id, row["thread_id"])
-            await _save(m.chat.id, m.message_id, target, await _send_copy(bot, m, target), row["tag"], row["album"], "")
+            return await _save(m.chat.id, m.message_id, target, copy_id, row["tag"], row["album"], "")
         elif m.text:
             await bot.edit_message_text(text, chat_id=chat_id, message_id=message_id, link_preview_options=preview(m),
                                         reply_markup=buttons(m))
         elif media and media[2] != row["media"]:
-            extra = {}
-            if media[0] in ("photo", "video", "animation"):
-                extra = {"show_caption_above_media": m.show_caption_above_media, "has_spoiler": m.has_media_spoiler}
-            await bot.edit_message_media(chat_id=chat_id, message_id=message_id, reply_markup=buttons(m),
-                                         media=INPUT_MEDIA[media[0]](media=media[1], caption=text or None, **extra))
+            await bot.edit_message_media(chat_id=chat_id, message_id=message_id, reply_markup=markup,
+                                         media=INPUT_MEDIA[media[0]](media=media[1], caption=caption,
+                                                                    **_media_options(m, media[0])))
             await db.execute("UPDATE reposts SET media=? WHERE channel_id=? AND post_id=? AND chat_id=? AND thread_id=?",
                              media[2], m.chat.id, m.message_id, chat_id, row["thread_id"])
         else:
-            await bot.edit_message_caption(chat_id=chat_id, message_id=message_id, caption=text or None,
-                                           show_caption_above_media=m.show_caption_above_media, reply_markup=buttons(m))
+            await bot.edit_message_caption(chat_id=chat_id, message_id=message_id, caption=caption,
+                                           show_caption_above_media=m.show_caption_above_media, reply_markup=markup)
     except TelegramBadRequest as e:
         problem = e.message.lower()
-        if "not modified" in problem:
-            return
-        if "not found" not in problem:
-            raise
-        # админ удалил копию в теме: запоминаем это, чтобы следующая правка поста не опубликовала её снова
-        await db.execute("UPDATE reposts SET message_id=0 WHERE channel_id=? AND post_id=? AND chat_id=? AND thread_id=?",
-                         m.chat.id, m.message_id, chat_id, row["thread_id"])
+        if "not modified" not in problem:
+            if "not found" not in problem:
+                raise
+            # Админ удалил копию: следующая правка не должна публиковать её снова.
+            await _remove_caption_parts(bot, chat_id, message_id)
+            return await db.execute(
+                "UPDATE reposts SET message_id=0 WHERE channel_id=? AND post_id=? AND chat_id=? AND thread_id=?",
+                m.chat.id, m.message_id, chat_id, row["thread_id"])
+    if separate:
+        await _send_caption_text(bot, m, (chat_id, row["thread_id"]), message_id, footer)
+    else:
+        await _remove_caption_parts(bot, chat_id, message_id)
 
 
 async def _remove(bot: Bot, channel: int, items):
@@ -187,6 +348,8 @@ async def _remove(bot: Bot, channel: int, items):
         with suppress(TelegramAPIError):
             await bot.delete_messages(chat_id, ids)
     for r in items:
+        if r["message_id"]:
+            await _remove_caption_parts(bot, chat_id, r["message_id"])
         await db.execute("DELETE FROM reposts WHERE channel_id=? AND post_id=? AND chat_id=? AND thread_id=?",
                          channel, r["post_id"], chat_id, thread)
 
@@ -236,9 +399,14 @@ async def sync(bot: Bot, posts: list[Message]):
                         await db.execute("UPDATE reposts SET tag=? WHERE channel_id=? AND post_id=? AND chat_id=? AND thread_id=?",
                                          targets[target], channel, r["post_id"], target[0], target[1])
                 for p in posts:
-                    for r in items:
-                        if r["post_id"] == p.message_id and r["message_id"]:
-                            await _update(bot, r, p, not album or p.message_id == min(holders, default=0))
+                    row = next((r for r in items if r["post_id"] == p.message_id), None)
+                    footer = not album or p.message_id == min(holders, default=0)
+                    if row and row["message_id"]:
+                        await _update(bot, row, p, footer)
+                    elif row is None and album:
+                        copy_id = await _send_copy(bot, p, target, footer=footer)
+                        media = media_of(p)
+                        await _save(channel, p.message_id, target, copy_id, tag, album, media[2] if media else "")
             except TelegramAPIError as e:
                 await _report(bot, target[0], first, e)
         known_posts = {p.message_id: p for p in posts}
@@ -247,8 +415,7 @@ async def sync(bot: Bot, posts: list[Message]):
                 continue
             try:
                 if album:
-                    await _publish_album(bot, channel, album, {min(holders): known_posts[min(holders)]}
-                                         if holders and min(holders) in known_posts else {}, target, tag)
+                    await _publish_album(bot, channel, album, known_posts, target, tag)
                 else:
                     await _publish(bot, first, target, tag)
             except TelegramAPIError as e:
