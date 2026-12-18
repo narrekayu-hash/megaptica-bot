@@ -58,6 +58,10 @@ CREATE TABLE IF NOT EXISTS reposts(
     PRIMARY KEY(channel_id, post_id, chat_id, thread_id)
 );
 CREATE INDEX IF NOT EXISTS reposts_album ON reposts(channel_id, album);
+CREATE TABLE IF NOT EXISTS repost_caption_parts(
+    chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, parts TEXT NOT NULL,
+    PRIMARY KEY (chat_id, message_id)
+);
 CREATE TABLE IF NOT EXISTS channel_albums(
     channel_id INTEGER, album TEXT, post_id INTEGER, caption INTEGER, tags TEXT, media TEXT,
     PRIMARY KEY(channel_id, post_id)
@@ -338,7 +342,8 @@ class Database:
 
     # группа превратилась в супергруппу — у неё новый ID
     async def migrate(self, old, new):
-        for table in ("chats", "warns", "content", "captcha", "topics", "members", "help", "ach", "seen", "reposts"):
+        for table in ("chats", "warns", "content", "captcha", "topics", "members", "help", "ach", "seen", "reposts",
+                      "repost_caption_parts"):
             await self.conn.execute(f"UPDATE OR REPLACE {table} SET chat_id=? WHERE chat_id=?", (new, old))
         await self.conn.commit()
         self._filters.pop(old, None)
