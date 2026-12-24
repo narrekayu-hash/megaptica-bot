@@ -94,6 +94,7 @@ DEFAULTS = {
     "clean_service": True,
     "topic_slow": {},  # id темы (строкой, «0» — General) -> секунды между сообщениями одного человека
     "topic_noreply": [],  # id тем, где нельзя отвечать на сообщения других участников
+    "topic_media": {},  # id темы -> разрешённые типы вложений
     "autoban": True,
     "helpers": True,
     "helper_min": 3,
@@ -248,8 +249,15 @@ DISCUSSION_DISABLED = dict.fromkeys((
     "games", "helpers", "posts_on", "welcome",
 ), False)
 DISCUSSION_DISABLED.update(sky_topic=None, ach_topic=None, games_topic=None, helper_post_topic=None,
-                           stopwords=[], topic_slow={}, topic_noreply=[], warn_action="reset")
+                           stopwords=[], topic_slow={}, topic_noreply=[], topic_media={}, warn_action="reset")
 DISCUSSION_COMMANDS = {"ban", "unban", "mute", "unmute", "warn", "unwarn", "warns", "bot", "help"}
+
+TOPIC_MEDIA_TYPES = {
+    "photo": "Фото", "video": "Видео", "animation": "GIF", "document": "Файлы",
+    "audio": "Аудио", "voice": "Голосовые", "video_note": "Кружочки", "sticker": "Стикеры",
+    "live_photo": "Живые фото",
+}
+TOPIC_MEDIA_DEFAULT = ("photo", "video")
 
 _cache = {}
 _titled = set()
