@@ -275,7 +275,8 @@ async def topics_view(c: int):
         t = str(tid)
         rows.append([btn(f"⏱ {name}: {fmt_duration(slow[t]) if slow.get(t) else 'выкл'}", a="tinp", c=c, k=t),
                      btn("↩️ нельзя" if t in noreply else "↩️ можно", a="nrt", c=c, k=t),
-                     btn("🏅 ✅" if t in helped else "🏅 ❌", a="hlp", c=c, k=t)])
+                     btn("🏅 ✅" if t in helped else "🏅 ❌", a="hlp", c=c, k=t),
+                     btn("📎 ✅" if s["topic_media"].get(t) else "📎 ❌", a="tmed", c=c, k=t)])
     rows.append([btn("« Назад", a="chat", c=c)])
     return ("<b>⏱ Темы</b>\n"
             "• <b>⏱ Таймер</b> — сколько каждый участник ждёт между своими сообщениями в теме. Если поторопится, "
@@ -283,8 +284,23 @@ async def topics_view(c: int):
             "• <b>↩️ Ответы</b> — можно ли отвечать (реплаем) на сообщения других участников. Если «нельзя», "
             "такие ответы удаляются, а автор получает подсказку, которую видит только он.\n\n"
             "• <b>🏅</b> — учитывать ли ответы в этой теме для «Помощника недели».\n\n"
+            "• <b>📎 Вложения</b> — разрешить публиковать только выбранные типы вложений в теме.\n\n"
             "Тема появится в списке, когда в ней кто-нибудь напишет. Таймер можно поставить и прямо в теме: "
             "<code>/timer 30s</code> или <code>таймер 2м</code>."), kb(rows)
+
+
+async def topic_media_view(c: int, thread: str, selected):
+    rows = [[btn("Выключить ограничение" if selected else "Включить ограничение", a="tmedt", c=c, k=thread)]]
+    if selected:
+        choices = [btn(f"{'✅' if kind in selected else '❌'} {label}", a="tmedt", c=c, k=f"{thread}/{kind}")
+                   for kind, label in settings.TOPIC_MEDIA_TYPES.items()]
+        rows.extend(choices[i:i + 2] for i in range(0, len(choices), 2))
+    rows.append([btn("« Темы", a="topics", c=c)])
+    topics = {str(r["thread_id"]): r["name"] for r in await db.topics(c)}
+    name = "Общая" if thread == "0" else topics.get(thread, f"Тема #{thread}")
+    return (f"<b>📎 Вложения · {escape(name)}</b>\n"
+            "При включённом ограничении участники могут публиковать только выбранные вложения. "
+            "К разрешённым вложениям можно добавлять подпись. Администраторы могут писать как обычно."), kb(rows)
 
 
 KIND_NAMES = {"auto": "бот выдаёт сам", "manual": "выдают админы командой /ачивка ответом на сообщение",
@@ -670,6 +686,27 @@ async def on_button(cb: CallbackQuery, callback_data: P, state: FSMContext, bot:
         return await cb.answer()
     elif a == "topics":
         view = await topics_view(c)
+    elif a in {"tmed", "tmedt"}:
+        thread, _, kind = k.partition("/")
+        if not thread.isdigit() or (kind and kind not in settings.TOPIC_MEDIA_TYPES):
+            return await cb.answer()
+        rules = dict((await settings.get(c))["topic_media"])
+        selected = set(rules.get(thread, ()))
+        if a == "tmedt":
+            if not kind:
+                selected = set() if selected else set(settings.TOPIC_MEDIA_DEFAULT)
+            elif not selected:
+                return await cb.answer("Сначала включи ограничение.", show_alert=True)
+            elif selected == {kind}:
+                return await cb.answer("Оставь хотя бы один тип вложения или выключи ограничение.", show_alert=True)
+            else:
+                selected.symmetric_difference_update({kind})
+            if selected:
+                rules[thread] = sorted(selected)
+            else:
+                rules.pop(thread, None)
+            await settings.put(c, "topic_media", rules)
+        view = await topic_media_view(c, thread, selected)
     elif a == "tinp":
         await state.set_state(Form.topic)
         await state.update_data(c=c, k=k)

@@ -11,7 +11,7 @@ from aiogram.types import Message
 
 from .. import settings
 from .. import antibot
-from . import achievements, helpers
+from . import achievements, discussion, helpers
 from ..actions import punish
 from ..texts import t
 from . import guard
@@ -143,6 +143,13 @@ class Antispam(BaseMiddleware):
                               if reason else "🔇 В этой теме нельзя писать до снятия ограничения модератором.")
                     await tell_author(bot, event, notice, None, "topic_mute")
                 return
+            if action == "topic_media":
+                deleted = await bot.delete_message(event.chat.id, event.message_id)
+                if deleted and event.from_user and not event.sender_chat:
+                    allowed = ", ".join(label for kind, label in settings.TOPIC_MEDIA_TYPES.items() if kind in reason)
+                    await tell_author(bot, event, f"📎 В этой теме можно публиковать только эти вложения: {allowed}.",
+                                      None, "topic_media")
+                return
             if action == "guard":
                 return await guard.punish(bot, event, reason)
             if action == "slow":
@@ -162,11 +169,15 @@ class Antispam(BaseMiddleware):
     async def check(self, bot: Bot, m: Message):
         chat = m.chat
         s = await settings.get(chat.id)
+        allowed = s["topic_media"].get(str(topic_key(m))) if chat.is_forum else None
+        media_rule = (("topic_media", allowed, []) if allowed and m.content_type not in allowed
+                      and (m.content_type in discussion.USER_CONTENT or m.content_type in settings.TOPIC_MEDIA_TYPES)
+                      else None)
         if m.sender_chat:
             # свой чат (анонимный админ) и автопост из привязанного канала не трогаем
             if m.sender_chat.id == chat.id or m.is_automatic_forward:
                 return None
-            return ("delete", "сообщение от имени канала", []) if s["antichannel"] else None
+            return ("delete", "сообщение от имени канала", []) if s["antichannel"] else media_rule
         user = m.from_user
         if user is None or await is_admin(bot, chat.id, user.id):
             return None
@@ -188,6 +199,8 @@ class Antispam(BaseMiddleware):
                 return "guard", v, []
             if v.action == "report":
                 await guard.punish(bot, m, v)
+        if media_rule:
+            return media_rule
         if chat.is_forum and str(topic_key(m)) in s["topic_noreply"]:
             r = m.reply_to_message
             if r and not r.forum_topic_created and (r.sender_chat or (r.from_user and r.from_user.id != user.id)):
