@@ -48,7 +48,10 @@ async def notify_reporter(bot: Bot, message: Message, text: str):
 async def report_to_admins(message: Message, bot: Bot):
     if not message.from_user or message.from_user.is_bot or message.sender_chat:
         return
-    destination = (await settings.get(message.chat.id))["report_chat"]
+    source = await settings.get(message.chat.id)
+    if settings.chat_profile(source) == "admin":
+        return
+    destination = source["report_chat"]
     if not destination:
         return await notify_reporter(bot, message, "Обращения к админам здесь пока не настроены.")
     now = time.monotonic()

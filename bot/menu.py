@@ -51,6 +51,9 @@ async def sync_chat(bot: Bot, chat_id: int):
         public = [("help", "О чате комментариев")]
         admin = [(command, description) for command, description in admin
                  if command in settings.DISCUSSION_COMMANDS and command != "help"]
+    elif s["admin_only"]:
+        public = [("help", "О режиме админчата")]
+        admin = []
     custom = [(r["name"], "Ответ увидишь только ты") for r in await db.content_list(chat_id, "cmd")
               if MENU_NAME.fullmatch(r["name"])] if s["cmd_custom"] else []
     eph = {c for c, _ in custom}

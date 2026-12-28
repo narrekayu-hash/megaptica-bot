@@ -9,7 +9,7 @@ from . import (achievements, admin_reports, antispam, guard, captcha, chats, con
 
 class FullGroup(Filter):
     async def __call__(self, message: Message):
-        return not (await settings.get(message.chat.id))["discussion_only"]
+        return settings.chat_profile(await settings.get(message.chat.id)) == "group"
 
 
 def build():

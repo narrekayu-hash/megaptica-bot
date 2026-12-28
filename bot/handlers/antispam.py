@@ -112,9 +112,12 @@ class Antispam(BaseMiddleware):
             return await handler(event, data)
         bot: Bot = data["bot"]
         await settings.touch(event.chat)
+        profile = settings.chat_profile(await settings.get(event.chat.id))
+        if profile == "admin":
+            return await handler(event, data)
         if event.from_user:
             await remember_user(event.from_user)
-        if (await settings.get(event.chat.id))["discussion_only"]:
+        if profile == "discussion":
             if not self.edited and event.from_user and not event.sender_chat:
                 antibot.remember(event.chat.id, event.from_user.id, event.message_id)
             return await handler(event, data)
