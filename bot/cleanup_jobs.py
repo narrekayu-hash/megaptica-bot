@@ -67,7 +67,7 @@ async def current(run_id: int):
 
 
 async def permitted(bot, chat_id: int, actor: int) -> bool:
-    if (await settings.get(chat_id))["discussion_only"] or not await can_manage(bot, actor, chat_id):
+    if settings.chat_profile(await settings.get(chat_id)) != "group" or not await can_manage(bot, actor, chat_id):
         return False
     try:
         member = await bot.get_chat_member(chat_id, actor)

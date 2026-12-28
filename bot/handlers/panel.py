@@ -16,6 +16,7 @@ import time
 
 from .. import achievements, antibot, menu, settings, sky, texts
 from ..db import db
+from ..ban_sync import SOURCE as MAIN_CHAT_USERNAME
 from ..settings import FIELDS, HINTS, SECTION_OF, SECTIONS
 from ..config import config
 from ..utils import can_manage, fmt_duration, is_chief, parse_duration, send_content, serialize
@@ -48,6 +49,7 @@ KINDS = {
 PREFIX = {"cmd": "/", "note": "#", "filter": ""}
 NO_ACCESS = ("Привет! Я бот-модератор чата.\n\nНастраивать меня могут только создатель чата и админы "
              "с правом «Изменение профиля группы».")
+PROFILE_LABELS = {"admin": "🛡 Админчат", "discussion": "💬 Комментарии", "group": "👥 Чат"}
 DISCUSSION_TOGGLES = {
     "spambot_cmd": "Команда /бот",
     "discussion_delete": "Удалять сообщения вне веток",
@@ -108,13 +110,20 @@ def show(key: str, v) -> str:
 
 
 # --- экраны ---
-async def home_view(bot: Bot, uid: int):
-    rows = [r for r in await db.all("SELECT chat_id, title FROM chats WHERE active=1 ORDER BY title")
+async def managed_chats(bot: Bot, uid: int):
+    return [r for r in await db.all("SELECT chat_id, title FROM chats WHERE active=1 ORDER BY title")
             if await can_manage(bot, uid, r["chat_id"])]
+
+
+async def home_view(bot: Bot, uid: int):
+    rows = []
+    for row in await managed_chats(bot, uid):
+        chat_id = row["chat_id"]
+        profile = settings.chat_profile(await settings.get(chat_id))
+        rows.append([btn(f"{PROFILE_LABELS[profile]} · {row['title'] or chat_id}", a="chat", c=chat_id)])
     if not rows:
         return NO_ACCESS, None
-    return "Выбери чат для настройки:", kb([[btn(r["title"] or str(r["chat_id"]), a="chat", c=r["chat_id"])]
-                                            for r in rows])
+    return "Выбери чат для настройки.", kb(rows)
 
 
 async def chat_view(c: int):
@@ -122,14 +131,42 @@ async def chat_view(c: int):
         return await discussion_view(c)
     row = await db.one("SELECT title FROM chats WHERE chat_id=?", c)
     rows = [[btn(title, a="sec", c=c, k=key)] for key, (title, _) in SECTIONS.items()]
-    rows.append([btn("💬 Комментарии канала", a="dcs", c=c)])
     rows.append([cleanup_button("🧹 Очистка чата", "home", c)])
     rows.append([btn(KINDS["cmd"][0], a="list", c=c, k="cmd"), btn("⏱ Темы", a="topics", c=c)])
     rows.append([btn(KINDS["filter"][0], a="list", c=c, k="filter"), btn(KINDS["note"][0], a="list", c=c, k="note")])
     rows.append([btn("🤖 Метки спама", a="mk", c=c), btn("✏️ Тексты", a="txs", c=c)])
     rows.append([btn("👥 Доступ к панели", a="acc", c=c)])
+    rows.append([btn("Назначить админчатом", a="role", c=c, k="admin")])
     rows.append([btn("« Чаты", a="home")])
     return f"⚙️ <b>{escape(row['title'] if row else str(c))}</b>\nЧто настраиваем?", kb(rows)
+
+
+async def admin_chat_view(bot: Bot, uid: int, c: int):
+    rows = []
+    for row in await managed_chats(bot, uid):
+        source_id = row["chat_id"]
+        s = await settings.get(source_id)
+        profile = settings.chat_profile(s)
+        if source_id == c or profile == "admin":
+            continue
+        enabled = any(s[key] == c or isinstance(s[key], dict) and s[key]["chat_id"] == c
+                      for key in ("report_chat", "log_chat"))
+        title = row["title"] or str(source_id)
+        marker = " ✓" if enabled else ""
+        rows.append([btn(f"{PROFILE_LABELS[profile]} · {title}{marker}", a="aroutes", c=source_id, k=str(c))])
+    if await is_chief(bot, uid, c):
+        rows.append([btn("Вернуть режим обычного чата", a="role", c=c, k="group")])
+    rows.append([btn("« Чаты", a="home")])
+    return ("<b>🛡 Админчат</b>\nВыбери, из какого чата должны приходить логи и вызовы @admin. "
+            "✓ означает, что оттуда уже настроена отправка в этот админчат."), kb(rows)
+
+
+async def admin_routes_view(c: int, admin_chat: int):
+    s = await settings.get(c)
+    rows = [[btn(f"{FIELDS[key][0]} · {show(key, s[key])}", a="inpar", c=c, k=f"{admin_chat}/{key}")]
+            for key in ("log_chat", "report_chat")]
+    rows.append([btn("« Админчат", a="chat", c=admin_chat)])
+    return "<b>🛡 Логи и обращения</b>\nВыбери настройку и пришли ссылку на нужную тему админчата.", kb(rows)
 
 
 async def discussion_view(c: int):
@@ -474,7 +511,7 @@ def prompt(key: str, value) -> str:
     return f"<b>{name}</b> — {HINTS[key]}\n{hint}\n\nСейчас:\n{current}"
 
 
-async def parse_value(bot: Bot, message: Message, typ: str, opt):
+async def parse_value(bot: Bot, message: Message, typ: str, opt, *, admin_chat: int | None = None):
     raw = (message.text or "").strip()
     if typ == "int":
         if not raw.isdigit():
@@ -504,6 +541,8 @@ async def parse_value(bot: Bot, message: Message, typ: str, opt):
             chat = await bot.get_chat(chat_ref)
             if chat.type != "supergroup" or not chat.is_forum:
                 raise ValueError("Ссылка должна вести в тему группы с включёнными темами.")
+            if admin_chat and chat.id != admin_chat:
+                raise ValueError("Пришли ссылку на тему из выбранного админчата.")
             query_thread = re.search(r"(?:^|&)thread=([1-9]\d*)(?:&|$)", topic["query"] or "")
             thread = int(query_thread[1] if query_thread else topic["thread"])
             await bot.send_message(chat.id, "✅ Эта тема выбрана для обращений @admin." if opt == "topic"
@@ -512,7 +551,7 @@ async def parse_value(bot: Bot, message: Message, typ: str, opt):
         except TelegramAPIError as e:
             raise ValueError(f"Не могу писать в эту тему: {escape(e.message)}")
         return {"chat_id": chat.id, "thread_id": None if thread == 1 else thread}
-    if opt == "topic":
+    if opt == "topic" or admin_chat:
         raise ValueError("Пришли ссылку на тему админчата.")
     if raw.lower() in ("я", "me"):
         target = message.from_user.id
@@ -591,15 +630,40 @@ async def on_button(cb: CallbackQuery, callback_data: P, state: FSMContext, bot:
     await state.clear()
     if c and not await can_manage(bot, cb.from_user.id, c):
         return await cb.answer("У тебя больше нет прав настраивать этот чат.", show_alert=True)
-    if c and (await settings.get(c))["discussion_only"]:
-        if a not in {"chat", "dcs", "dcl", "dct", "dcp", "dce"} and not (a == "inp" and k in {"log_chat", "report_chat"}):
+    profile = settings.chat_profile(await settings.get(c)) if c else "group"
+    if profile == "admin" and a not in {"chat", "role"}:
+        return await cb.answer("Открой панель админчата через /start.", show_alert=True)
+    if profile == "discussion":
+        if a not in {"chat", "dcs", "dcl", "dct", "dcp", "dce", "aroutes", "inpar"} and not (a == "inp" and k in {"log_chat", "report_chat"}):
             return await cb.answer("Для этой группы доступны только настройки комментариев.", show_alert=True)
         if a == "dct" and k == "discussion_warn_public":
             return await cb.answer("Предупреждения в этой группе публикуются текстом.", show_alert=True)
     if a == "home":
         view = await home_view(bot, cb.from_user.id)
     elif a == "chat":
-        view = await chat_view(c)
+        view = await (admin_chat_view(bot, cb.from_user.id, c) if profile == "admin" else chat_view(c))
+    elif a == "role" and k in {"admin", "group"}:
+        if not await is_chief(bot, cb.from_user.id, c):
+            return await cb.answer("Режим может менять владелец Мегаптицы или создатель чата.", show_alert=True)
+        chat = await bot.get_chat(c)
+        if k == "admin" and (chat.username or "").lower() == MAIN_CHAT_USERNAME:
+            return await cb.answer("Этот чат используется как основной. Выбери отдельный админчат.", show_alert=True)
+        await settings.put(c, "admin_only", k == "admin")
+        await menu.sync_chat(bot, c)
+        view = await (admin_chat_view(bot, cb.from_user.id, c) if k == "admin" else chat_view(c))
+    elif a in {"aroutes", "inpar"}:
+        admin_id, _, key = k.partition("/")
+        if (not re.fullmatch(r"-\d{1,15}", admin_id) or not await can_manage(bot, cb.from_user.id, int(admin_id))
+                or settings.chat_profile(await settings.get(int(admin_id))) != "admin"):
+            return await cb.answer("Панель админчата недоступна.", show_alert=True)
+        admin_chat = int(admin_id)
+        if a == "inpar" and key in {"log_chat", "report_chat"}:
+            await state.set_state(Form.value)
+            await state.update_data(c=c, k=key, admin_chat=admin_chat)
+            await cb.message.answer(prompt(key, (await settings.get(c))[key]),
+                                    reply_markup=await _cancel(c, "aroutes", admin_id))
+            return await cb.answer()
+        view = await admin_routes_view(c, admin_chat)
     elif a == "sec":
         view = await section_view(c, k)
     elif a == "skm":
@@ -880,7 +944,8 @@ async def _form_chat(message: Message, state: FSMContext, bot: Bot):
         await state.clear()
         await message.answer("У тебя больше нет прав настраивать этот чат.")
         return None
-    if ((await settings.get(data["c"]))["discussion_only"]
+    profile = settings.chat_profile(await settings.get(data["c"]))
+    if profile == "admin" or (profile == "discussion"
             and await state.get_state() != Form.discussion_value.state
             and not (await state.get_state() == Form.value.state and data.get("k") in {"log_chat", "report_chat"})):
         await state.clear()
@@ -955,15 +1020,23 @@ async def on_value(message: Message, state: FSMContext, bot: Bot):
     if not data:
         return
     c, k = data["c"], data["k"]
+    admin_chat = data.get("admin_chat")
+    if admin_chat and (not await can_manage(bot, message.from_user.id, admin_chat)
+                       or settings.chat_profile(await settings.get(admin_chat)) != "admin"):
+        await state.clear()
+        return await message.answer("Панель админчата недоступна.")
     _, typ, opt = FIELDS[k]
     try:
-        value = await parse_value(bot, message, typ, opt)
+        value = await parse_value(bot, message, typ, opt, admin_chat=admin_chat)
     except ValueError as e:
         return await message.answer(f"⚠️ {e}")
     await settings.put(c, k, value)
     await state.clear()
-    text, markup = await (discussion_view(c) if (await settings.get(c))["discussion_only"]
-                          else section_view(c, SECTION_OF[k]))
+    if admin_chat:
+        text, markup = await admin_routes_view(c, admin_chat)
+    else:
+        text, markup = await (discussion_view(c) if (await settings.get(c))["discussion_only"]
+                              else section_view(c, SECTION_OF[k]))
     await message.answer("✅ Сохранено.\n\n" + text, reply_markup=markup)
 
 

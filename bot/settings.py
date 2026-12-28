@@ -122,6 +122,7 @@ DEFAULTS = {
     "posts_link": True,
     "discussion_channel": 0,
     "discussion_only": False,
+    "admin_only": False,
     "discussion_template": None,
     "discussion_autopost": True,
     "discussion_delete": True,
@@ -254,6 +255,8 @@ DISCUSSION_DISABLED = dict.fromkeys((
 DISCUSSION_DISABLED.update(sky_topic=None, ach_topic=None, games_topic=None, helper_post_topic=None,
                            stopwords=[], topic_slow={}, topic_noreply=[], topic_media={}, warn_action="reset")
 DISCUSSION_COMMANDS = {"ban", "unban", "mute", "unmute", "warn", "unwarn", "warns", "bot", "help"}
+ADMIN_DISABLED = {**DISCUSSION_DISABLED, "discussion_channel": None, "report_chat": None,
+                  "spambot_cmd": False}
 
 TOPIC_MEDIA_TYPES = {
     "photo": "Фото", "video": "Видео", "animation": "GIF", "document": "Файлы",
@@ -281,9 +284,22 @@ async def _get(chat_id: int) -> dict:
     return s
 
 
+def chat_profile(s: dict) -> str:
+    if s.get("discussion_only"):
+        return "discussion"
+    if s.get("admin_only"):
+        return "admin"
+    return "group"
+
+
 async def get(chat_id: int) -> dict:
     s = await _get(chat_id)
-    return {**s, **DISCUSSION_DISABLED} if s["discussion_only"] else s
+    profile = chat_profile(s)
+    if profile == "discussion":
+        return {**s, **DISCUSSION_DISABLED}
+    if profile == "admin":
+        return {**s, **ADMIN_DISABLED}
+    return s
 
 
 async def put(chat_id: int, key: str, value):
