@@ -11,7 +11,7 @@ from aiogram.types import Message
 
 from .. import settings
 from .. import antibot
-from . import achievements, discussion, helpers
+from . import achievements, admin_reports, discussion, helpers
 from ..actions import punish
 from ..texts import t
 from . import guard
@@ -131,6 +131,10 @@ class Antispam(BaseMiddleware):
             return await handler(event, data)
 
         action, reason, extra_ids = verdict
+        if action in ("slow", "noreply", "topic_media") and admin_reports.REPORT_PATTERN.match(event.text or ""):
+            with suppress(TelegramAPIError):
+                await bot.delete_message(event.chat.id, event.message_id)
+            return await handler(event, data)
         if action in ("slow", "noreply") and _is_command(event):
             # команду в медленной теме тихо убираем, но отвечаем на неё: ответ всё равно увидит только автор
             with suppress(TelegramAPIError):
