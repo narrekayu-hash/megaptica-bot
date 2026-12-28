@@ -15,7 +15,8 @@ FIELDS = {
     "warn_limit": ("Лимит варнов", "int", (1, 20)),
     "warn_action": ("За лимит варнов", "enum", {**_pick("mute", "kick", "ban"), "reset": "только сбросить счётчик"}),
     "mute_minutes": ("Срок авто-наказаний, мин", "int", (0, 525600)),
-    "log_chat": ("Лог-чат", "chat", None),
+    "log_chat": ("Куда отправлять логи", "chat", None),
+    "report_chat": ("Куда отправлять @admin", "chat", "topic"),
     "antiflood": ("Антифлуд", "bool", None),
     "flood_limit": ("Макс. сообщений", "int", (2, 50)),
     "flood_seconds": ("За секунд", "int", (1, 120)),
@@ -75,6 +76,7 @@ DEFAULTS = {
     "warn_action": "mute",
     "mute_minutes": 1440,
     "log_chat": None,
+    "report_chat": None,
     "antiflood": False,
     "flood_limit": 6,
     "flood_seconds": 5,
@@ -158,6 +160,7 @@ HINTS = {
     "warn_action": "что бот делает, когда предупреждения кончились",
     "mute_minutes": "на сколько бот сам мутит/банит (0 — навсегда)",
     "log_chat": "куда присылать отчёт о каждом наказании",
+    "report_chat": "куда отправлять обращения участников через @admin",
     "antiflood": "наказывать за много сообщений подряд",
     "flood_limit": "сколько сообщений подряд ещё можно",
     "flood_seconds": "за какое время считаются сообщения",
@@ -225,7 +228,7 @@ HINTS = {
 }
 
 SECTIONS = {
-    "mod": ("🛡 Модерация", ["warn_limit", "warn_action", "mute_minutes", "log_chat"]),
+    "mod": ("🛡 Модерация", ["warn_limit", "warn_action", "mute_minutes", "log_chat", "report_chat"]),
     "spam": ("🚫 Антиспам", ["autoban", "autoban_days", "spam_level", "cas", "old_delete", "antiflood", "flood_limit", "flood_seconds", "flood_action", "antilink",
                             "link_whitelist", "antiforward", "antichannel", "spam_action", "stopwords",
                             "stop_action"]),

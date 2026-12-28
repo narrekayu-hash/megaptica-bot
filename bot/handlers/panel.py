@@ -99,6 +99,8 @@ def show(key: str, v) -> str:
     if typ == "text":
         return "задан" if v else "пусто"
     if typ == "chat":
+        if isinstance(v, dict):
+            return f"{v['chat_id']} · " + (f"тема #{v['thread_id']}" if v["thread_id"] else "Общая")
         return str(v) if v else "выкл"
     if typ == "topic":
         return "выкл" if v is None else ("Общая" if v == "0" else f"тема #{v}")
@@ -148,6 +150,7 @@ async def discussion_view(c: int):
         [btn("Предпросмотр", a="dcp", c=c)],
     ])
     if s["discussion_only"]:
+        rows.append([btn("Логи", a="inp", c=c, k="log_chat"), btn("Вызов @admin", a="inp", c=c, k="report_chat")])
         rows.append([btn("« Чаты", a="home")])
         status = "Режим подключён." if linked else "Подключи режим, чтобы включить обработку комментариев."
         return ("<b>💬 Комментарии канала</b>\n" + status +
@@ -457,8 +460,10 @@ def prompt(key: str, value) -> str:
                 "Отправь «-», чтобы выключить.")
         current = show(key, value)
     elif typ == "chat":
-        hint = ("Перешли сюда любое сообщение из канала или группы для логов (я должен быть там админом) "
-                "или отправь их ID. «я» — присылать логи тебе сюда, «-» — отключить.")
+        hint = ("Пришли ссылку на тему админчата или на сообщение внутри неё. "
+                "Мегаптица должна быть в админчате и иметь право писать в тему. «-» — отключить.")
+        if key == "log_chat":
+            hint += " Для целого чата можно прислать его ID или переслать сообщение. «я» — логи в личку."
         current = show(key, value)
     else:
         hint = "Отправь новый текст, форматирование сохранится. «-» — очистить."
@@ -491,6 +496,24 @@ async def parse_value(bot: Bot, message: Message, typ: str, opt):
     if raw == "-":
         return None
     origin = message.forward_origin
+    topic = re.fullmatch(r"https://t\.me/(?:(?:c/(?P<private>\d+))|(?P<public>[A-Za-z][A-Za-z0-9_]+))"
+                         r"/(?P<thread>[1-9]\d*)(?:/\d+)?/?(?:\?(?P<query>[^#]*))?", raw)
+    if topic:
+        chat_ref = int("-100" + topic["private"]) if topic["private"] else f"@{topic['public']}"
+        try:
+            chat = await bot.get_chat(chat_ref)
+            if chat.type != "supergroup" or not chat.is_forum:
+                raise ValueError("Ссылка должна вести в тему группы с включёнными темами.")
+            query_thread = re.search(r"(?:^|&)thread=([1-9]\d*)(?:&|$)", topic["query"] or "")
+            thread = int(query_thread[1] if query_thread else topic["thread"])
+            await bot.send_message(chat.id, "✅ Эта тема выбрана для обращений @admin." if opt == "topic"
+                                   else "✅ Эта тема выбрана для логов Мегаптицы.",
+                                   message_thread_id=None if thread == 1 else thread)
+        except TelegramAPIError as e:
+            raise ValueError(f"Не могу писать в эту тему: {escape(e.message)}")
+        return {"chat_id": chat.id, "thread_id": None if thread == 1 else thread}
+    if opt == "topic":
+        raise ValueError("Пришли ссылку на тему админчата.")
     if raw.lower() in ("я", "me"):
         target = message.from_user.id
     elif origin is not None and (getattr(origin, "chat", None) or getattr(origin, "sender_chat", None)):
@@ -569,7 +592,7 @@ async def on_button(cb: CallbackQuery, callback_data: P, state: FSMContext, bot:
     if c and not await can_manage(bot, cb.from_user.id, c):
         return await cb.answer("У тебя больше нет прав настраивать этот чат.", show_alert=True)
     if c and (await settings.get(c))["discussion_only"]:
-        if a not in {"chat", "dcs", "dcl", "dct", "dcp", "dce"}:
+        if a not in {"chat", "dcs", "dcl", "dct", "dcp", "dce"} and not (a == "inp" and k in {"log_chat", "report_chat"}):
             return await cb.answer("Для этой группы доступны только настройки комментариев.", show_alert=True)
         if a == "dct" and k == "discussion_warn_public":
             return await cb.answer("Предупреждения в этой группе публикуются текстом.", show_alert=True)
@@ -681,8 +704,9 @@ async def on_button(cb: CallbackQuery, callback_data: P, state: FSMContext, bot:
     elif a == "inp":
         await state.set_state(Form.value)
         await state.update_data(c=c, k=k)
-        await cb.message.answer(prompt(k, (await settings.get(c))[k]),
-                                reply_markup=await _cancel(c, "sec", SECTION_OF[k]))
+        current = await settings.get(c)
+        back = await _cancel(c, "dcs") if current["discussion_only"] else await _cancel(c, "sec", SECTION_OF[k])
+        await cb.message.answer(prompt(k, current[k]), reply_markup=back)
         return await cb.answer()
     elif a == "topics":
         view = await topics_view(c)
@@ -857,7 +881,8 @@ async def _form_chat(message: Message, state: FSMContext, bot: Bot):
         await message.answer("У тебя больше нет прав настраивать этот чат.")
         return None
     if ((await settings.get(data["c"]))["discussion_only"]
-            and await state.get_state() != Form.discussion_value.state):
+            and await state.get_state() != Form.discussion_value.state
+            and not (await state.get_state() == Form.value.state and data.get("k") in {"log_chat", "report_chat"})):
         await state.clear()
         return None
     return data
@@ -937,7 +962,8 @@ async def on_value(message: Message, state: FSMContext, bot: Bot):
         return await message.answer(f"⚠️ {e}")
     await settings.put(c, k, value)
     await state.clear()
-    text, markup = await section_view(c, SECTION_OF[k])
+    text, markup = await (discussion_view(c) if (await settings.get(c))["discussion_only"]
+                          else section_view(c, SECTION_OF[k]))
     await message.answer("✅ Сохранено.\n\n" + text, reply_markup=markup)
 
 

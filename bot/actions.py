@@ -34,9 +34,11 @@ async def log(bot: Bot, chat: Chat, text: str, markup=None, fallback_to_owners=F
     """Пишет в лог-чат. Важные отчёты (с кнопками) без лог-чата уходят владельцам в ЛС."""
     target = (await settings.get(chat.id))["log_chat"]
     targets = [target] if target else (sorted(config.owners) if fallback_to_owners else [])
-    for target_chat in targets:
+    for destination in targets:
+        target_chat, thread = (destination["chat_id"], destination["thread_id"]) if isinstance(destination, dict) else (destination, None)
         try:
-            await bot.send_message(target_chat, f"<b>{escape(chat.title or str(chat.id))}</b>\n{text}", reply_markup=markup)
+            await bot.send_message(target_chat, f"<b>{escape(chat.title or str(chat.id))}</b>\n{text}",
+                                   message_thread_id=thread, reply_markup=markup)
         except TelegramAPIError as e:
             log_.warning("Не удалось отправить лог в %s: %s", target_chat, e)
 
